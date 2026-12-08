@@ -26,7 +26,7 @@ INSERT INTO incoming_webhooks (
     $4::jsonb,
     $5::jsonb,
     'pending'
-) RETURNING id, provider, external_event_id, event_type, payload, headers, status, processed_at, error_message, created_at, updated_at
+) RETURNING id, provider, external_event_id, event_type, payload, headers, status, processed_at, error_message, created_at, updated_at, retry_count, next_retry_at
 `
 
 type CreateIncomingWebhookParams struct {
@@ -58,12 +58,14 @@ func (q *Queries) CreateIncomingWebhook(ctx context.Context, arg CreateIncomingW
 		&i.ErrorMessage,
 		&i.CreatedAt,
 		&i.UpdatedAt,
+		&i.RetryCount,
+		&i.NextRetryAt,
 	)
 	return i, err
 }
 
 const getIncomingWebhookByExternalID = `-- name: GetIncomingWebhookByExternalID :one
-SELECT id, provider, external_event_id, event_type, payload, headers, status, processed_at, error_message, created_at, updated_at FROM incoming_webhooks 
+SELECT id, provider, external_event_id, event_type, payload, headers, status, processed_at, error_message, created_at, updated_at, retry_count, next_retry_at FROM incoming_webhooks 
 WHERE provider = $1 AND external_event_id = $2 
 LIMIT 1
 `
@@ -89,12 +91,14 @@ func (q *Queries) GetIncomingWebhookByExternalID(ctx context.Context, arg GetInc
 		&i.ErrorMessage,
 		&i.CreatedAt,
 		&i.UpdatedAt,
+		&i.RetryCount,
+		&i.NextRetryAt,
 	)
 	return i, err
 }
 
 const getIncomingWebhookByID = `-- name: GetIncomingWebhookByID :one
-SELECT id, provider, external_event_id, event_type, payload, headers, status, processed_at, error_message, created_at, updated_at FROM incoming_webhooks WHERE id = $1::uuid LIMIT 1
+SELECT id, provider, external_event_id, event_type, payload, headers, status, processed_at, error_message, created_at, updated_at, retry_count, next_retry_at FROM incoming_webhooks WHERE id = $1::uuid LIMIT 1
 `
 
 func (q *Queries) GetIncomingWebhookByID(ctx context.Context, id pgtype.UUID) (IncomingWebhook, error) {
@@ -112,16 +116,29 @@ func (q *Queries) GetIncomingWebhookByID(ctx context.Context, id pgtype.UUID) (I
 		&i.ErrorMessage,
 		&i.CreatedAt,
 		&i.UpdatedAt,
+		&i.RetryCount,
+		&i.NextRetryAt,
 	)
 	return i, err
 }
 
 const listPendingIncomingWebhooks = `-- name: ListPendingIncomingWebhooks :many
-SELECT id, provider, external_event_id, event_type, payload, headers, status, processed_at, error_message, created_at, updated_at FROM incoming_webhooks
-WHERE status = 'pending'
-ORDER BY created_at ASC
-LIMIT $1
-FOR UPDATE SKIP LOCKED
+WITH selected_webhooks AS (
+    SELECT id
+    FROM incoming_webhooks
+    WHERE status IN ('pending', 'failed')
+      AND (next_retry_at IS NULL OR next_retry_at <= now())
+    ORDER BY created_at ASC
+    LIMIT $1
+    FOR UPDATE SKIP LOCKED
+)
+UPDATE incoming_webhooks
+SET
+    status = 'processing',
+    updated_at = now()
+FROM selected_webhooks
+WHERE incoming_webhooks.id = selected_webhooks.id
+RETURNING incoming_webhooks.id, incoming_webhooks.provider, incoming_webhooks.external_event_id, incoming_webhooks.event_type, incoming_webhooks.payload, incoming_webhooks.headers, incoming_webhooks.status, incoming_webhooks.processed_at, incoming_webhooks.error_message, incoming_webhooks.created_at, incoming_webhooks.updated_at, incoming_webhooks.retry_count, incoming_webhooks.next_retry_at
 `
 
 func (q *Queries) ListPendingIncomingWebhooks(ctx context.Context, limit int32) ([]IncomingWebhook, error) {
@@ -145,6 +162,8 @@ func (q *Queries) ListPendingIncomingWebhooks(ctx context.Context, limit int32) 
 			&i.ErrorMessage,
 			&i.CreatedAt,
 			&i.UpdatedAt,
+			&i.RetryCount,
+			&i.NextRetryAt,
 		); err != nil {
 			return nil, err
 		}
@@ -156,14 +175,64 @@ func (q *Queries) ListPendingIncomingWebhooks(ctx context.Context, limit int32) 
 	return items, nil
 }
 
+const markIncomingWebhookFailed = `-- name: MarkIncomingWebhookFailed :one
+UPDATE incoming_webhooks
+SET status        = CASE WHEN retry_count + 1 >= 5 THEN 'dead_letter' ELSE 'failed' END,
+    retry_count   = retry_count + 1,
+    next_retry_at = CASE WHEN retry_count + 1 >= 5 THEN NULL ELSE now() + (power(2, retry_count) * interval '1 second') END,
+    error_message = $1,
+    updated_at    = now()
+WHERE id = $2::uuid
+RETURNING id, provider, external_event_id, event_type, payload, headers, status, processed_at, error_message, created_at, updated_at, retry_count, next_retry_at
+`
+
+type MarkIncomingWebhookFailedParams struct {
+	ErrorMessage pgtype.Text `json:"error_message"`
+	ID           pgtype.UUID `json:"id"`
+}
+
+func (q *Queries) MarkIncomingWebhookFailed(ctx context.Context, arg MarkIncomingWebhookFailedParams) (IncomingWebhook, error) {
+	row := q.db.QueryRow(ctx, markIncomingWebhookFailed, arg.ErrorMessage, arg.ID)
+	var i IncomingWebhook
+	err := row.Scan(
+		&i.ID,
+		&i.Provider,
+		&i.ExternalEventID,
+		&i.EventType,
+		&i.Payload,
+		&i.Headers,
+		&i.Status,
+		&i.ProcessedAt,
+		&i.ErrorMessage,
+		&i.CreatedAt,
+		&i.UpdatedAt,
+		&i.RetryCount,
+		&i.NextRetryAt,
+	)
+	return i, err
+}
+
+const resetStuckIncomingWebhooks = `-- name: ResetStuckIncomingWebhooks :exec
+UPDATE incoming_webhooks
+SET status = 'pending',
+    retry_count = retry_count + 1,
+    updated_at = now()
+WHERE status = 'processing' AND updated_at < now() - INTERVAL '5 minutes'
+`
+
+func (q *Queries) ResetStuckIncomingWebhooks(ctx context.Context) error {
+	_, err := q.db.Exec(ctx, resetStuckIncomingWebhooks)
+	return err
+}
+
 const updateIncomingWebhookStatus = `-- name: UpdateIncomingWebhookStatus :one
 UPDATE incoming_webhooks
 SET status = $1,
-    processed_at = CASE WHEN $1 = 'processed' THEN now() ELSE processed_at END,
+    processed_at = CASE WHEN $1 IN ('success', 'processed') THEN now() ELSE processed_at END,
     error_message = $2,
     updated_at = now()
 WHERE id = $3::uuid
-RETURNING id, provider, external_event_id, event_type, payload, headers, status, processed_at, error_message, created_at, updated_at
+RETURNING id, provider, external_event_id, event_type, payload, headers, status, processed_at, error_message, created_at, updated_at, retry_count, next_retry_at
 `
 
 type UpdateIncomingWebhookStatusParams struct {
@@ -187,6 +256,8 @@ func (q *Queries) UpdateIncomingWebhookStatus(ctx context.Context, arg UpdateInc
 		&i.ErrorMessage,
 		&i.CreatedAt,
 		&i.UpdatedAt,
+		&i.RetryCount,
+		&i.NextRetryAt,
 	)
 	return i, err
 }

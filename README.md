@@ -1,6 +1,8 @@
-# 💰 Distributed Payments & Ledger Engine
+# Distributed Payments Engine
 
-> **For Recruiters:** A production-grade payment engine built from first principles. Shows how to scale financial systems, prevent fraud, handle failure gracefully, and keep money consistent across distributed services. Built in Go because speed and simplicity matter when reliability is non-negotiable.
+> A Go payment-ledger project focused on transaction integrity, idempotent APIs, asynchronous settlement, and measurable performance under load.
+>
+> **Scope:** This is an engineering portfolio and local-development project. It is not an audited or production-certified payment processor; external-provider behavior is simulated.
 
 [![Go Version](https://img.shields.io/badge/Go-1.25+-00ADD8?style=for-the-badge&logo=go&logoColor=white)](https://go.dev/)
 [![PostgreSQL](https://img.shields.io/badge/PostgreSQL-16+-316192?style=for-the-badge&logo=postgresql&logoColor=white)](https://www.postgresql.org/)
@@ -9,68 +11,44 @@
 
 ---
 
-## The Problem We're Solving
+## Engineering Goals
 
-You're building a payment system. Sounds simple, right? **It's not.**
+Payment workflows need more than a successful HTTP response. The system must preserve ledger invariants, make retries safe, and distinguish request acceptance from asynchronous settlement.
 
-Imagine:
-- User A deposits $100. The API says "success" but Kafka is slow, is the balance actually updated?
-- Two transfers hit the same account simultaneously. Do both go through? Does money get duplicated or lost?
-- External payment provider times out mid-transaction. Did the money leave? Is it stuck?
-- You need to process **1 million requests** but the endpoint can't handle the load?
+This project demonstrates:
 
-Most tutorials show you a simple `transfer` endpoint that does: `SELECT balance → deduct → UPDATE`. 
-**That breaks in production.** 
-
-This project shows what *actually works* proven patterns from companies like Stripe, Wise, and PayStack.
+- Double-entry journal writes and balance projections for account activity
+- Idempotency and retry handling across API and persistence layers
+- PostgreSQL transactions and concurrent account updates
+- Kafka-backed workers for asynchronous deposit and withdrawal workflows
+- Unit, integration, end-to-end, and performance test layers
 
 ---
 
-## 🏗️ Architecture: Why Everything Is The Way It Is
+## Architecture and Trade-offs
 
 ### 1. **Double-Entry Accounting (Not Just "Create Transfer")**
 
-**The Problem:** Most payment apps do:
+**The Problem:** A naive transfer implementation might do:
 ```go
 balance -= amount  // Update balance
 transfer.Status = "success"  // Mark transfer done
 // What if it crashes between these two lines?
 ```
 
-**The Solution:** Every transaction creates two balanced `JournalLines`:
-- **Debit** from source account (money leaves)
-- **Credit** to destination account (money arrives)
-
-Database guarantee: `Sum(Debits) - Sum(Credits) == 0`
-
-**Why it matters:** You can always reconstruct the truth. Every balance is just a *calculated projection* of the journal, never stored directly. If something breaks, you recompute. If auditors ask "show me every kobo that moved" you have it, immutable and timestamped.
+Transfers record journal lines for the source, destination, and fee revenue where applicable. Balance projections support account queries; the journal provides the accounting record. The test reports verify ledger conservation for the exercised workloads.
 
 ---
 
-### 2. **Kafka + Background Workers (Why Deposits Don't Block)**
+### 2. **Kafka + Background Workers for Asynchronous Work**
 
-**The Problem:**
+**Flow:**
 ```
-POST /deposit
-  → Call external provider (Paystack)
-  → Wait 5-10 seconds for response
-  → Return to user
-
-Process 1 million requests? Your server dies waiting.
+POST /v1/account/deposit → Publish to Kafka → Return 202 (Accepted)
+Background Worker → Consume event → Run the simulated provider workflow → Update ledger
 ```
 
-**The Solution:**
-```
-POST /deposit → Publish to Kafka → Return 202 (Accepted)
-Background Worker → Consume from Kafka → Call provider → Update ledger
-```
-
-**Why it matters:** 
-- API responds in **milliseconds**, not seconds
-- Handle 1M requests without your server sweating
-- Provider is slow? Kafka buffers the work
-- Provider is down? Kafka keeps the work safe until recovery
-- You can scale workers independently from API servers
+`202 Accepted` means the request was accepted for processing; it does not mean settlement has completed. The local Compose stack uses a single Kafka broker, so it is a development/test topology rather than a production durability configuration.
 
 ---
 
@@ -89,36 +67,13 @@ Database: INSERT into outbox → NOTIFY outbox_events_channel
 Worker wakes up instantly (zero polling, zero waste)
 ```
 
-**Why it matters:** 
-- Real-time event delivery (not 5-second delays)
-- Zero wasted database queries
-- Scales to millions of events without overhead
-- This is what real fintech companies use (not YouTube tutorials)
+Notifications wake workers when relevant database state changes, reducing the need for repeated polling. The durable event/outbox state remains the source of truth; notification delivery is not presented as a production-scale guarantee.
 
 ---
 
-### 4. **Optimistic Concurrency Control (OCC) — Race Condition Prevention**
+### 4. **Concurrent Writes: PostgreSQL Transactions and Row Locks**
 
-**The Problem:** Two transfers hit the same account simultaneously:
-```
-Transfer 1: SELECT balance → 1000
-Transfer 2: SELECT balance → 1000
-Transfer 1: UPDATE balance = 700
-Transfer 2: UPDATE balance = 500  ← WRONG! (should be 300, not 500)
-```
-Money magically disappeared. This is a real bug in naive payment systems.
-
-**The Solution:** Version-based database constraints:
-```go
-UPDATE balance SET amount=X WHERE id=? AND version=old_version AND new_version = version + 1
-```
-If the version doesn't match, the second transfer fails safely. The user retries and succeeds. No race conditions.
-
-**Why it matters:** 
-- No race conditions (they just can't happen)
-- No heavy table locks (which would be slow)
-- Just elegant, battle-tested database guarantees
-- Fintech standard pattern
+Transfer writes run in a database transaction and acquire account and balance-projection row locks in a deterministic order. This protects concurrent balance changes and avoids inconsistent reads. It also creates a throughput trade-off: transfers that touch the same row can queue behind one another. The performance results below make that trade-off visible rather than claiming contention-free transfers.
 
 ---
 
@@ -127,31 +82,20 @@ If the version doesn't match, the second transfer fails safely. The user retries
 **The Problem:** User retries a request due to network timeout. Does it get charged twice?
 
 **The Solution:**
-- **Redis** (fast): Check if `idempotency_key:123` exists → return cached response instantly
-- **Postgres** (persistent): Unique constraint on idempotency_key → if duplicate tries to insert, database rejects it
+- **Redis** supports fast idempotency checks and cached responses.
+- **PostgreSQL** stores durable idempotency state and enforces database-level uniqueness.
 
-**Why it matters:** 
-- First retry is cached instantly (Redis)
-- If Redis crashes, Postgres still prevents duplicates
-- Users can safely retry without fearing double-charges
-- This is why successful payment systems are "safe by default"
+**Why it matters:** Retries can be handled without blindly repeating a financial operation. The API still reports errors when idempotency state cannot be checked or persisted.
 
 ---
 
 ### 6. **Circuit Breaker (Smart Failure Handling)**
 
-**The Problem:** Paystack is having issues. Your app keeps hammering them with requests anyway. Everything times out. System melts down.
+**The Problem:** A provider timeout or error can cause repeated calls and extend request latency.
 
-**The Solution:** Using `gobreaker`:
-- After 5 consecutive failures → **Open circuit** (stop calling provider)
-- Wait 30 seconds → **Half-open** (try once carefully)
-- Success → **Close circuit** (resume normal operation)
+**The Solution:** The local mock-provider circuit breaker is configured to open after 3 consecutive failures, with a 10-second open timeout and one half-open request.
 
-**Why it matters:** 
-- You *stop* making the problem worse
-- System degrades gracefully instead of cascading failure
-- Users get clear errors immediately instead of 30-second timeouts
-- Reduces load on struggling provider, helping them recover
+**Why it matters:** The breaker limits calls during an unhealthy-provider window. Its behavior is exercised against the local mock provider; it is not evidence of integration with a live payment gateway.
 
 ---
 
@@ -160,7 +104,7 @@ If the version doesn't match, the second transfer fails safely. The user retries
 * **Comprehensive Transfers:** P2P, Deposits (inbound), and Withdrawals (outbound)
 * **Funds Reservation (Holds):** Two-stage withdrawals—place a hold, call the provider, then consume or release based on outcome
 * **Internal Webhooks:** Secure webhook processing with signature verification and idempotency
-* **Background Workers:** Scalable workers for outbox event shipping and webhook processing
+* **Background Workers:** Workers for outbox events and webhook processing
 * **Real-time Event Streaming:** PostgreSQL `LISTEN/NOTIFY` → Kafka → Consumers
 * **Swagger/OpenAPI Docs:** Full API documentation at `/swagger/`
 
@@ -172,78 +116,38 @@ If the version doesn't match, the second transfer fails safely. The user retries
 |-----------|--------|-----|
 | **Language** | Go (Golang) | Fast compile, simple syntax, goroutines make concurrency easy |
 | **Router** | Chi | Lightweight, fast, minimal overhead |
-| **Database** | PostgreSQL 16+ | ACID guarantees, `LISTEN/NOTIFY`, JSON support, proven for fintech |
-| **Query Builder** | SQLC | Type-safe SQL (catches bugs at compile time, not production) |
-| **Cache** | Redis 7+ | Sub-millisecond lookups for idempotency keys |
-| **Messaging** | Apache Kafka | Durable event streaming, scales to millions of events |
+| **Database** | PostgreSQL 16+ | Transactions, constraints, `LISTEN/NOTIFY`, and JSON support |
+| **Query Generation** | sqlc | Generates typed Go methods from SQL queries |
+| **Cache** | Redis 7+ | Idempotency coordination and cached responses |
+| **Messaging** | Apache Kafka | Asynchronous event processing |
 | **API Docs** | Swagger/OpenAPI | Self-documenting, interactive testing |
 | **External Providers** | Paystack (mock) | Real payment gateway patterns |
 
 ---
 
-## 📦 Project Structure
+## Project Structure
 
 ```
-src/
-├── database/                    # SQLC generated code
-│   ├── gen/                     # Type-safe queries (auto-generated)
-│   ├── migrations/              # SQL migration files
-│   ├── queries/                 # Raw SQL query definitions
-│   ├── knexfile.ts              # Migration config
-│   ├── sqlc.yaml                # SQLC configuration
-│   └── tx.go                    # Transaction helpers
-│
-├── internal/
-│   ├── messaging/
-│   │   ├── producer/            # Kafka producer (publishes events)
-│   │   └── consumer/            # Kafka consumer (subscribes to events)
-│   │
-│   ├── outbox/
-│   │   └── outbox.go            # Outbox pattern: persist events + NOTIFY
-│   │
-│   └── worker/
-│       ├── background_workers.go # Worker startup
-│       └── timer.go              # Worker loop management
-│
-├── routes/
-│   ├── handler_account.go       # Account CRUD endpoints
-│   ├── handler_balance.go       # Balance query endpoints
-│   ├── handler_transfer.go      # Transfer endpoints
-│   ├── handler_user.go          # User endpoints
-│   ├── deposite.go              # Deposit flow (yes, typo in original)
-│   ├── withdraw.go              # Withdrawal flow
-│   ├── holds.go                 # Hold management
-│   ├── webhook.go               # Webhook handlers (Paystack callbacks)
-│   ├── health.go                # Health check endpoint
-│   ├── models.go                # Request/response DTOs
-│   ├── provider.go              # Provider abstraction
-│   ├── server.go                # Server setup + routes
-│   ├── handler_error.go         # Error handling middleware
-│   ├── utility.go               # Helper functions
-│   ├── json.go                  # JSON encoding/decoding
-│   └── error.go                 # Error types
-│
-└── main.go                      # Application entry point
+cmd/
+├── main.go                      # API entry point and dependency wiring
+├── database/
+│   ├── gen/                     # sqlc-generated queries and models
+│   ├── migrations/              # Database migrations
+│   └── queries/                 # SQL query definitions
+└── routes/                      # HTTP handlers, middleware, and providers
+
+internal/
+├── services/                    # Payment and account workflows
+├── messaging/                   # Kafka producers and consumers
+├── worker/                      # Background workers
+├── outbox/                      # Outbox/event notification handling
+└── utilities/                   # Shared types and helpers
 
 tests/
-├── e2e/                         # End-to-End HTTP tests (real server)
-│   ├── e2e_test.go              # 7 real payment scenarios
-│   ├── KAFKA_FIX_README.md      # Kafka setup guide
-│   ├── setup_kafka.sh           # Kafka auto-setup script
-│   └── setup_kafka.ps1          # Kafka auto-setup (Windows)
-│
-├── integration/                 # Database workflow tests
-│   └── integration_test.go      # Real DB + Redis workflows
-│
-├── unit/                        # Logic validation
-│   ├── handlers_smoke_test.go   # Handler basic tests
-│   ├── json_test.go             # JSON marshaling tests
-│   ├── provider_test.go         # Provider logic tests
-│   ├── utility_test.go          # Utility function tests
-│   └── webhook_test.go          # Webhook signature tests
-│
-└── performance/                 # Load testing
-    └── README.md
+├── unit/                        # Isolated behavior tests
+├── integration/                 # Database and service integration tests
+├── e2e/                         # End-to-end API workflows
+└── performance/                 # Load profiles, benchmarks, and reports
 ```
 
 ---
@@ -257,285 +161,136 @@ tests/
 - Apache Kafka 7.9.0+ (with KRaft mode)
 - Docker & Docker Compose (recommended for full stack)
 
-### Option 1: Using Docker Compose (Recommended)
+### Run the local stack with Docker Compose
 
 ```bash
 # Clone the repository
 git clone https://github.com/OMODON-ETEMI/distributed-payments-engine
+cd distributed-payments-engine
 
-# Copy environment file
+# Create local configuration
 cp .env.example .env
 
-# Start all services (PostgreSQL, Redis, Kafka with KRaft)
-docker-compose up -d
-
-# Run database migrations
-go run src/main.go --migrate  # Or use your migration tool
-
-# Start the server
-go run src/main.go
+# Start the API and dependencies; the migration service runs as part of Compose
+docker compose up -d --build
+docker compose ps
+curl -i http://localhost:8000/v1/healthz
 ```
 
-**Important:** The Docker Compose setup ensures all services communicate correctly:
-- PostgreSQL at `postgres:5432` (inside Docker network)
-- Redis at `redis:6379`
-- Kafka at `kafka:9092`
-- Your app connects via service names, not localhost
+Inside the Compose network, the API connects to PostgreSQL at `postgres:5432`, Redis at `redis:6379`, and Kafka at `broker:29092`. The example environment is configured for containers; if you run the Go process directly on the host, use host-reachable service addresses instead.
 
-**For Local Development (without Docker):**
+To inspect the API documentation, open `http://localhost:8000/swagger/index.html`. To follow application logs:
 ```bash
-# Start services locally
-postgres -D /usr/local/var/postgres  # macOS
-redis-server
-./kafka-start.sh  # Start Kafka broker
-
-# Configure .env
-DB_URL=postgres://localhost:5432/payments
-REDIS_ADDR=localhost:6379
-KAFKA_BROKERS=localhost:9092
-
-# Run migrations
-migrate -path src/database/migrations -database "$DB_URL" up
-
-# Start the app
-go run src/main.go
+docker compose logs -f payment_service_engine
 ```
 
-### Configuration (.env file)
+---
 
-```env
-# Server
-PORT=8000
+## Validation Strategy
 
-# Database
-DB_URL=postgres://payment_user:lendsqr@postgres:5432/distributed_payments?sslmode=disable
+Correctness and performance answer different questions. Unit, integration, and end-to-end tests validate behavior and financial invariants; performance tests measure latency, throughput, and settlement under a defined local workload. A passing test process does not imply every report-only performance objective was met.
 
-# Cache
-REDIS_ADDR=redis:6379
-
-# Messaging
-KAFKA_BROKERS=kafka:9092
-
-# External Providers
-PAYSTACK_SECRET_KEY=your_paystack_key_here
-PAYSTACK_BASE_URL=https://api.paystack.co
-
-# Logging
-LOG_LEVEL=info
-```
-
-### Running the Application
+**Latest local verification:** The functional and simulated user-flow tests passed. The performance run also completed its correctness checks with zero unexpected errors and zero ledger variance, while the report flagged the K-16 P50 and sustained P95 latency objectives as above target. Those are performance gaps, not failures of the tested payment behavior.
 
 ```bash
-# Start the server (listens on http://localhost:8000)
-go run src/main.go
+# Unit tests
+go test ./tests/unit/...
 
-# View API documentation
-open http://localhost:8000/swagger/
+# Integration tests (requires the configured PostgreSQL and Redis test services)
+go test ./tests/integration/...
 
-# Check health
-curl http://localhost:8000/v1/err
+# End-to-end tests (requires the API and supporting services to be running)
+go test -count=1 -timeout 120s ./tests/e2e/...
+
+# Performance suite (requires a running API; resource guidance below)
+go test -count=1 -timeout 600s ./tests/performance/...
 ```
+
+See [`tests/performance/README.md`](tests/performance/README.md) for workload profiles, tuning variables, and repeatable run instructions.
 
 ---
 
-## 🧪 Testing Strategy
+## Design Decisions and Operational Boundaries
 
-Testing isn't optional—it's how we catch what we miss as developers.
+### Asynchronous acceptance is not settlement
 
-### Why Testing Matters
+The deposit endpoint accepts work and returns `202 Accepted`; a background worker continues the provider and ledger workflow. Tests therefore report acceptance latency separately from settlement latency. The local Compose stack uses a single Kafka broker with replication factor 1, which is useful for development but is not a highly available production topology.
 
-In my past projects, building without proper tests meant:
-- Development was **slow** (every change broke something unexpected)
-- Scope kept changing (no safety net to refactor)
-- Deployments were **scary** (you never knew what would break)
-- Bugs found in production were **expensive** (way harder to fix)
+### PostgreSQL protects financial writes
 
-**With testing, I caught:**
-- Bad business logic (unit tests)
-- Race conditions (integration tests)
-- Slow dependencies (e2e tests)
-- Configuration issues (e2e tests with real services)
+Transfers use database transactions and ordered row-level locks for accounts and balance projections. This provides a clear consistency boundary, but shared rows can serialize concurrent transactions. The transfer baseline below is a concrete example of that throughput trade-off.
 
-### Test Tiers
+### Compose is a reproducible development environment
 
-**1. Unit Tests** (`tests/unit/`)
-```bash
-go test -v ./tests/unit/...
-```
-- **What:** Business logic in isolation
-- **Example:** JSON parsing, utility functions, error handling
-- **Speed:** Milliseconds
-
-**2. Integration Tests** (`tests/integration/`)
-```bash
-go test -v ./tests/integration/...
-```
-- **What:** Real database, Redis, workflows (no HTTP)
-- **Example:** User creation → Account creation → Deposit
-- **Speed:** Seconds (talks to real DB)
-
-**3. E2E Tests** (`tests/e2e/`)
-```bash
-# Start server first: go run src/main.go
-go test -v ./tests/e2e/...
-```
-- **What:** Real HTTP calls to running server, end-to-end payment flows
-- **Examples:** 
-  - Complete payment flow (user → account → deposit → check balance)
-  - Concurrent transfers (10 simultaneous requests)
-  - Idempotency verification (retry with same request)
-  - Provider failure & recovery
-  - Webhook processing
-- **Speed:** 5-30 seconds
-- **Key Pattern:** Each step calls `assertBalance()` to wait for Kafka consumer to process before moving to next step
-
-**4. Performance Tests** (`tests/performance/`)
-```bash
-go test -v -bench ./tests/performance/...
-```
-- **What:** Load testing, stress testing, throughput validation
-- **Speed:** Depends on workload
-
-### Run All Tests
-
-```bash
-# Unit + Integration tests (no running server needed)
-go test -v ./tests/unit/... ./tests/integration/...
-
-# Full suite (start server first)
-go test -v ./...
-
-# With coverage
-go test -v -coverprofile=coverage.out ./...
-go tool cover -html=coverage.out
-```
+The Compose stack wires the API, PostgreSQL, Redis, Kafka, and Control Center together. It is not a production deployment blueprint: the local provider is simulated, the broker is single-node, and the published benchmark does not include a Docker resource-limit profile.
 
 ---
 
-## 🎯 Engineering Decisions Explained
+## Engineering Evidence
 
-### Why Kafka Instead of Simple Database Inserts?
-
-**Without Kafka (Bad):**
-- Deposit endpoint calls Paystack API (5-10 seconds)
-- API endpoint blocks waiting for response
-- Process 100 concurrent deposits = 10 servers doing nothing but waiting
-- Provider goes down = your API is dead too
-
-**With Kafka (Good):**
-- Deposit endpoint returns immediately (202 Accepted)
-- Work goes to Kafka queue (instant, never lost)
-- Background workers process in parallel
-- 1 worker farm handles all deposits
-- Provider down = work waits safely in queue
-
-**Real-world:** At 1M requests/day with 5-second provider latency, Kafka saves you from needing 57+ API servers.
+| Area | Implementation | Evidence |
+|---|---|---|
+| Ledger integrity | Transfer workflow writes journal entries and updates balance projections in a PostgreSQL transaction ([`transfer.go`](internal/services/transfer.go)); account and projection locks are acquired in deterministic order ([`locking.sql`](cmd/database/queries/locking.sql)). | The recorded workloads reported zero ledger variance. |
+| Retry safety | Redis/PostgreSQL idempotency checks are shared across transfer, deposit, and withdrawal services ([`utility.go`](internal/utilities/utility.go)). | The journey report verified 20/20 duplicate retries; Go K-16 recorded 45 idempotency retries. |
+| Asynchronous settlement | Deposit and withdrawal processing is split across service, Kafka, and worker components ([`deposits.go`](internal/services/deposits.go), [`background_workers.go`](internal/worker/background_workers.go)). | Acceptance latency is reported separately from Kafka settlement and settlement-drain time. |
+| Concurrency trade-offs | Transfers use explicit database row locks rather than claiming contention-free writes ([`transfer.go`](internal/services/transfer.go), [`locking.sql`](cmd/database/queries/locking.sql)). | The 32-worker transfer baseline records P50/P95 latency and throughput in the [benchmark report](tests/performance/results/BENCHMARK_REPORT.md). |
+| Validation | End-to-end scenarios and load profiles live in [`e2e_test.go`](tests/e2e/e2e_test.go), [`performance_test.go`](tests/performance/performance_test.go), and [`benchmarks_test.go`](tests/performance/benchmarks_test.go). | Correctness assertions and report-only latency objectives are intentionally reported separately. |
 
 ---
 
-### Why PostgreSQL Instead of Other Databases?
+## Performance Baseline
 
-**Why NOT MongoDB/NoSQL:**
-- Payment transactions need **ACID guarantees** (Atomicity, Consistency, Isolation, Durability)
-- Double-entry ledger needs strict schema validation
-- Transactions must be serializable (no lost updates)
+These are **project-local comparison objectives**, not universal SLAs or production capacity claims. They are report-only: a `go test` run can pass its correctness assertions while one or more latency objectives are exceeded.
 
-**Why PostgreSQL:**
-- **ACID** compliance (non-negotiable for fintech)
-- **`LISTEN/NOTIFY`** (enables real-time event streaming without polling)
-- **Optimistic Locking** with version columns
-- **JSON support** for metadata/webhooks
-- **Proven** in production at every fintech company
+| Metric | Local comparison objective |
+|---|---:|
+| P50 latency | ≤ 100 ms |
+| P95 latency | ≤ 500 ms |
+| P99 latency | ≤ 1,000 ms |
+| Unexpected error rate | ≤ 0.1% |
+| Ledger variance | 0 (correctness requirement) |
 
----
+### Recorded workload results
 
-### Why LISTEN/NOTIFY Instead of Cronjobs?
+Snapshot generated 2026-12-08 on one local run. `ABOVE` means the measured value exceeded the local comparison objective; it does not mean the payment functionality assertion failed. The exact source revision and runner command were not captured; Docker CPU and memory limits were also not recorded. See the report for the provenance limitations.
 
-**Cronjob approach (every 5 seconds):**
-- 10,000 pending events in queue
-- Cronjob wakes up → queries database 10,000 times
-- 4 wasted queries per second per event
-- Delay: 0-5 seconds (unpredictable)
+| Profile | Load | Throughput | P50 | P95 | P99 | Correctness / notes |
+|---|---|---:|---:|---:|---:|---|
+| Go K-16 mixed | 16 workers, 1,645 requests | 120.72 req/s | 114.54 ms (above) | 316.67 ms | 421.98 ms | 0 unexpected errors; 0 ledger variance; 2.25 s settlement drain |
+| Sustained | 24 workers, 20.25 s | 136.77 req/s | 37.97 ms | 575.06 ms (above) | 813.37 ms | 0 unexpected errors; 0 ledger variance; 0.32 s drain |
+| Spike | 10 → 80 → 10 workers, 19.78 s | 685.81 req/s | 35.81 ms | 168.64 ms | 607.62 ms | 0 unexpected errors; 0 ledger variance; 128.87 s settlement drain |
+| k6 mixed workload | 23,282 total requests | 243.31 req/s | 196.20 ms (above) | 608.41 ms (above) | Not reported | 0% HTTP failure ratio; all operation checks passed |
 
-**LISTEN/NOTIFY approach:**
-- Event published → database sends instant notification
-- Worker wakes up immediately
-- Zero wasted queries
-- Delay: milliseconds (deterministic)
+The k6 HTTP failure ratio is status-based; it is not the same metric as the Go report's unexpected error rate.
 
-**At scale:** Cronjobs waste millions of queries. LISTEN/NOTIFY scales elegantly.
+### Per-operation baseline
 
----
+The operation baseline used 1,000 requests per operation. These are observations, not acceptance thresholds.
 
-### Why Containerization (Docker)?
+| Operation | Concurrency | Throughput | P50 | P95 | P99 |
+|---|---:|---:|---:|---:|---:|
+| Create user | 50 | 3,816 req/s | 7.65 ms | 35.22 ms | 142.70 ms |
+| Create account | 50 | 2,624 req/s | 17.99 ms | 23.11 ms | 29.93 ms |
+| Deposit acknowledgement | 64 | 2,794 req/s | 1.52 ms | 48.93 ms | 256.69 ms |
+| P2P transfer | 32 | 56.66 req/s | 504.57 ms | 1,084.10 ms | 1,563.99 ms |
+| Balance query | 50 | 10,695 req/s | 3.90 ms | 9.10 ms | 11.77 ms |
+| Webhook ingest | 50 | 17,730 req/s | 2.31 ms | 4.85 ms | 6.43 ms |
 
-**Problem:** In previous projects with 1-2 containers, I just used localhost.
+The separate sequential Go transfer microbenchmark measured **14.81 ms/op** (96 iterations, 8,184 B/op, 102 allocs/op). It sends one request at a time and is not directly comparable to the concurrent latency percentiles above.
 
-**Reality in this project:**
-- Kafka uses KRaft mode (Kafka Raft) for self-managed coordination—no external Zookeeper required
-- Kafka needs separate broker
-- Kafka Confluent Control Center for monitoring
-- PostgreSQL, Redis, App Service all need to talk to each other
-- They all need the same network
+Transfers are the clear performance outlier in this snapshot. At 32 workers, transfer P50 was 504.57 ms and P95 was 1,084.10 ms, while balance and webhook requests remained much faster. That is a performance investigation signal, not evidence that the transfer flow is functionally incorrect.
 
-**Solution:** Docker Compose orchestrates this:
-```yaml
-postgres: # Accessible as "postgres:5432" from any container
-redis: # "redis:6379"
-kafka: # "kafka:9092"
-app: # "app:8000"
-```
+### Correctness evidence is separate
 
-**Why:** You need containers to communicate **autonomously** (without localhost), not just run independently. Docker handles the networking.
+The recorded simulated journey report completed 20/20 users, verified 20/20 idempotency retries and active holds, passed the overdraw boundary check, and reported zero ledger variance. The Go K-16 run recorded 1,645 successful requests and zero unexpected errors. These results validate the tested scenarios; they are not a formal audit or a guarantee for every deployment.
 
----
+### Hardware and resource guidance
 
-### Why Containerization at Deployment?
+The published run used Windows on an Intel Core i7-11800H (8 physical cores / 16 threads, 2.30 GHz), 15.7 GB RAM, Go 1.26.2, PostgreSQL 16, Redis 7, and Kafka 7.9.0 in Docker Compose.
 
-**On live servers:** DO NOT use Air (file watcher). It's for development.
+For a comparable run, use a host in at least that class: **8 CPU cores and 16 GB of RAM**. As a practical starting allocation, give Docker about **6 vCPUs and 8 GB RAM** for the full local stack, keep several GB available to the host, and avoid running the benchmark while CPU- or memory-heavy workloads are active. These Docker values are recommendations, not a measured minimum: the published run did not record Docker Desktop’s CPU or memory limits. Check `docker stats` and host utilization before interpreting a latency regression. Under-provisioning or power throttling can cause timeouts and queueing without indicating a functional defect.
 
-**For production:**
-```dockerfile
-# Build stage
-FROM golang:1.25 AS builder
-WORKDIR /app
-COPY . .
-RUN go build -o app src/main.go
-
-# Runtime stage
-FROM alpine:latest
-COPY --from=builder /app/app .
-CMD ["./app"]
-```
-
-This gives you:
-- **Small image** (multi-stage build removes Go compiler)
-- **Fast startup** (no recompilation)
-- **Consistent environment** (same OS in container as on server)
-
----
-
-## 🏆 What Makes This Special
-
-✅ **Double-entry ledger** (not tutorial-level balance updates)  
-✅ **Kafka + background workers** (handles 1M requests)  
-✅ **Real-time event streaming** (LISTEN/NOTIFY, not cronjobs)  
-✅ **Race condition prevention** (OCC, not table locks)  
-✅ **Idempotency by design** (Redis + Postgres hybrid)  
-✅ **Graceful failure** (Circuit breaker for external providers)  
-✅ **Comprehensive testing** (unit + integration + e2e)  
-✅ **Production-ready** (no shortcuts, real patterns)
-
----
-
-## 📊 Performance Characteristics
-
-- **Deposit Processing:** 202 response in <10ms (work queued to Kafka)
-- **Balance Query:** <5ms (indexed database query)
-- **Concurrent Transfers:** 10+ simultaneous without blocking
-- **Provider Timeout:** Circuit breaks after 5 failures, graceful degradation
-- **Scalability:** Horizontal (add more background workers)
+See the [full benchmark report](tests/performance/results/BENCHMARK_REPORT.md) and [performance test guide](tests/performance/README.md) for run details and methodology.
 
 ---
 
@@ -553,10 +308,9 @@ This gives you:
 - Idempotency strategies
 
 **PostgreSQL:**
-- LISTEN/NOTIFY for real-time events
-- Optimistic locking with versioning
-- Transaction isolation levels
-- SQLC for type-safe queries
+- Transaction boundaries and row-level locking
+- LISTEN/NOTIFY as a worker wake-up mechanism
+- SQLC-generated typed query methods
 
 **Kafka:**
 - Topic initialization and consumer group management
@@ -582,7 +336,7 @@ This gives you:
 
 ## 🔗 Let's Connect
 
-I'm a **Backend Engineer** obsessed with building systems that don't fail when it matters most. I specialize in distributed architectures, transaction integrity, and high-performance Go services.
+I'm a **Backend Engineer** focused on reliable Go services, transaction integrity, distributed workflows, and evidence-driven performance work.
 
 **I am currently open to new opportunities.** If you are looking for an engineer who treats every line of code as a liability and every transaction as sacred, let's talk.
 

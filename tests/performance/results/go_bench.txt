@@ -1,0 +1,35 @@
+goos: windows
+goarch: amd64
+pkg: github.com/OMODON-ETEMI/distributed-payments-engine/tests/performance
+cpu: 11th Gen Intel(R) Core(TM) i7-11800H @ 2.30GHz
+BenchmarkCreateUser-2      	     438	   2534220 ns/op	    6907 B/op	      92 allocs/op
+--- BENCH: BenchmarkCreateUser-2
+    performance_test.go:585: Γ£ô Server running at http://localhost:8000
+    performance_test.go:585: Γ£ô Server running at http://localhost:8000
+    performance_test.go:585: Γ£ô Server running at http://localhost:8000
+BenchmarkCreateAccount-2   	     218	   5605484 ns/op	    7210 B/op	      99 allocs/op
+--- BENCH: BenchmarkCreateAccount-2
+    performance_test.go:585: Γ£ô Server running at http://localhost:8000
+    performance_test.go:585: Γ£ô Server running at http://localhost:8000
+    performance_test.go:585: Γ£ô Server running at http://localhost:8000
+BenchmarkDeposit-2         	    2734	    411696 ns/op	    8094 B/op	     110 allocs/op
+--- BENCH: BenchmarkDeposit-2
+    performance_test.go:585: Γ£ô Server running at http://localhost:8000
+    performance_test.go:585: Γ£ô Server running at http://localhost:8000
+    performance_test.go:585: Γ£ô Server running at http://localhost:8000
+BenchmarkTransfer-2        	      96	  14805922 ns/op	    8184 B/op	     102 allocs/op
+--- BENCH: BenchmarkTransfer-2
+    performance_test.go:585: Γ£ô Server running at http://localhost:8000
+    performance_test.go:585: Γ£ô Server running at http://localhost:8000
+BenchmarkBalanceQuery-2    	    2140	    556150 ns/op	    4730 B/op	      60 allocs/op
+--- BENCH: BenchmarkBalanceQuery-2
+    performance_test.go:585: Γ£ô Server running at http://localhost:8000
+    performance_test.go:585: Γ£ô Server running at http://localhost:8000
+    performance_test.go:585: Γ£ô Server running at http://localhost:8000
+BenchmarkWebhook-2         	    2296	    523520 ns/op	    8487 B/op	     118 allocs/op
+--- BENCH: BenchmarkWebhook-2
+    performance_test.go:585: Γ£ô Server running at http://localhost:8000
+    performance_test.go:585: Γ£ô Server running at http://localhost:8000
+    performance_test.go:585: Γ£ô Server running at http://localhost:8000
+PASS
+ok  	github.com/OMODON-ETEMI/distributed-payments-engine/tests/performance	44.774s

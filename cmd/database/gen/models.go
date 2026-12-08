@@ -121,6 +121,8 @@ type IncomingWebhook struct {
 	ErrorMessage    pgtype.Text        `json:"error_message"`
 	CreatedAt       pgtype.Timestamptz `json:"created_at"`
 	UpdatedAt       pgtype.Timestamptz `json:"updated_at"`
+	RetryCount      int32              `json:"retry_count"`
+	NextRetryAt     pgtype.Timestamptz `json:"next_retry_at"`
 }
 
 // Append-only double-entry lines. Balances must be derived from this table and journal_transactions.

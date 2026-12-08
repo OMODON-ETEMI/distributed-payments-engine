@@ -28,7 +28,7 @@ func HandleTransferFailed(ctx context.Context, data json.RawMessage, d *database
 
 	trfID, _ := internal.StringtoPgUuid(transferData.Reference)
 
-	check, err := internal.IdemCheck(ctx, d.Queries, rdb, transferData.Reference, transferData.Status, requestHash, "transfer_success")
+	check, err := internal.IdemCheck(ctx, d.Queries, rdb, transferData.Reference, transferData.Status, requestHash, "transfer_failed")
 	if err != nil {
 		if check.IsProcessing {
 			return fmt.Errorf("429: Another concurrent thread is still processing this request, please retry later")
@@ -40,7 +40,7 @@ func HandleTransferFailed(ctx context.Context, data json.RawMessage, d *database
 	}
 	idempkey, err := d.Queries.CreateIdempotencyKey(ctx, db.CreateIdempotencyKeyParams{
 		IdempotencyKey: transferData.Reference,
-		Scope:          "Transfer_failed",
+		Scope:          "transfer_failed",
 		RequestHash:    []byte(requestHash),
 		ExpiresAt: pgtype.Timestamptz{
 			Time:  time.Now().Add(24 * time.Hour),
@@ -132,7 +132,7 @@ func HandleTransferFailed(ctx context.Context, data json.RawMessage, d *database
 		if err != nil {
 			return fmt.Errorf("failed to marshal outbox payload: %w", err)
 		}
-		if err = internal.SaveIdem(ctx, d.Queries, rdb, transferData.Status, transferData.Reference, idempkey.ID, payloadBytes, 400); err != nil {
+		if err = internal.SaveIdem(ctx, q, rdb, transferData.Status, transferData.Reference, idempkey.ID, payloadBytes, 400); err != nil {
 			return fmt.Errorf("error saving idempotency key: %v", err)
 		}
 		headersMap := map[string]interface{}{
@@ -172,8 +172,7 @@ func HandleTransferSuccess(ctx context.Context, data json.RawMessage, d *databas
 		return fmt.Errorf("Invalid reference")
 	}
 
-	// zero, _ := StringToNumeric("0.00")
-	check, err := internal.IdemCheck(ctx, d.Queries, rdb, transferData.Reference, transferData.Status, requestHash, transferData.Status)
+	check, err := internal.IdemCheck(ctx, d.Queries, rdb, transferData.Reference, transferData.Status, requestHash, "transfer_success")
 	if err != nil {
 		if check.IsProcessing {
 			return fmt.Errorf("429: Another concurrent thread is still processing this request, please retry later")
@@ -181,13 +180,7 @@ func HandleTransferSuccess(ctx context.Context, data json.RawMessage, d *databas
 		return fmt.Errorf("Error checking idempotency key: %v", err)
 	}
 	if !check.ShouldProceed {
-		if check.CachedResponse == nil {
-			return fmt.Errorf("received empty cached response for completed transaction")
-		}
-		var cachedData internal.TransferResponse
-		if err := json.Unmarshal(check.CachedResponse, &cachedData); err != nil {
-			return fmt.Errorf("failed to unmarshal cached response: %w", err)
-		}
+		return nil
 	}
 
 	idempkey, err := d.Queries.CreateIdempotencyKey(ctx, db.CreateIdempotencyKeyParams{
@@ -356,7 +349,7 @@ func HandleTransferSuccess(ctx context.Context, data json.RawMessage, d *databas
 			return fmt.Errorf("failed to marshal payload: %w", err)
 		}
 
-		if err = internal.SaveIdem(ctx, d.Queries, rdb, transferData.Status, transferData.Reference, idempkey.ID, payloadBytes, 201); err != nil {
+		if err = internal.SaveIdem(ctx, q, rdb, transferData.Status, transferData.Reference, idempkey.ID, payloadBytes, 201); err != nil {
 			return fmt.Errorf("error saving idempotency key: %v", err)
 		}
 		headersMap := map[string]interface{}{

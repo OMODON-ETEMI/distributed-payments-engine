@@ -309,7 +309,11 @@ func CreateTransfer(ctx context.Context, params internal.TransferParams, d *data
 		}
 
 		// Save Idempotency
-		return internal.SaveIdem(ctx, q, rdb, params.CustomerID, params.IdempotencyKeyID, idempkey.ID, payloadBytes, 201)
+		idemBytes, err := json.Marshal(internal.ToTransferResponse(trf, &jtx))
+		if err != nil {
+			return fmt.Errorf("marshaling idempotency response: %w", err)
+		}
+		return internal.SaveIdem(ctx, q, rdb, params.CustomerID, params.IdempotencyKeyID, idempkey.ID, idemBytes, 201)
 	})
 
 	if err != nil {

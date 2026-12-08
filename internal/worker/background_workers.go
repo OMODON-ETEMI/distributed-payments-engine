@@ -5,6 +5,9 @@ import (
 	"encoding/json"
 	"fmt"
 	"log"
+	"os"
+	"sync"
+	"time"
 
 	db "github.com/OMODON-ETEMI/distributed-payments-engine/cmd/database/gen"
 	"github.com/OMODON-ETEMI/distributed-payments-engine/cmd/routes"
@@ -24,6 +27,47 @@ func StartWebhookWorker(ctx context.Context, api *routes.ApiConfig) {
 	go OutboxEventProcessor(ctx, OutboxWorkSignal, api)
 
 	go Listener(ctx, WorkSignal, OutboxWorkSignal, api)
+	go retryAndReaperLoop(ctx, WorkSignal, OutboxWorkSignal, api)
+
+	// Drain any pending/due rows left over from before startup
+	select {
+	case WorkSignal <- struct{}{}:
+	default:
+	}
+	select {
+	case OutboxWorkSignal <- struct{}{}:
+	default:
+	}
+}
+
+func retryAndReaperLoop(ctx context.Context, WorkSignal chan struct{}, OutboxWorkSignal chan struct{}, api *routes.ApiConfig) {
+	retryTicker := time.NewTicker(2 * time.Second)
+	reaperTicker := time.NewTicker(5 * time.Minute)
+	defer retryTicker.Stop()
+	defer reaperTicker.Stop()
+
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-retryTicker.C:
+			select {
+			case WorkSignal <- struct{}{}:
+			default:
+			}
+			select {
+			case OutboxWorkSignal <- struct{}{}:
+			default:
+			}
+		case <-reaperTicker.C:
+			if err := api.Db.Queries.ResetStuckIncomingWebhooks(ctx); err != nil {
+				log.Printf("Failed to reset stuck incoming webhooks: %v", err)
+			}
+			if err := api.Db.Queries.ResetStuckOutboxEvent(ctx); err != nil {
+				log.Printf("Failed to reset stuck outbox events: %v", err)
+			}
+		}
+	}
 }
 
 func StartWithdrawalKafkWorker(ctx context.Context, api *routes.ApiConfig, consumer *consumer.KafkaConsumer) {
@@ -92,51 +136,130 @@ func StartDepositKafkaWorker(ctx context.Context, api *routes.ApiConfig, consume
 
 func WebhookProcessor(ctx context.Context, WorkSignal chan struct{}, api *routes.ApiConfig) {
 	for range WorkSignal {
-		webhook, err := api.Db.Queries.ListPendingIncomingWebhooks(ctx, 100)
-		if err != nil || len(webhook) == 0 {
-			continue
-		}
-		for _, w := range webhook {
-			var processingErr error
-
-			if w.EventType.String == "withdrawal.webhook" {
-				var webhookData internal.WebhookBody
-				if err := json.Unmarshal(w.Payload, &webhookData); err != nil {
-					processingErr = fmt.Errorf("decoding withdrawal webhook: %w", err)
-				} else {
-					services.HandleWebhookLogic(ctx, webhookData, w, api.Db, api.Redis)
-					continue
-				}
-			} else if w.EventType.String == "deposit.transfer" {
-				_, processingErr = services.DepositLogic(ctx, w.Payload, api.Db, api.Redis)
+		for {
+			webhook, err := api.Db.Queries.ListPendingIncomingWebhooks(ctx, 100)
+			if err != nil {
+				log.Printf("Worker failed to list pending webhooks: %v", err)
+				time.Sleep(time.Second)
+				break
 			}
-
-			// Handle status updates for non-autonomous logic (like Deposits)
-			if processingErr != nil {
-				log.Printf("Worker failed to process webhook %s: %v", w.ID, processingErr)
-				api.Db.Queries.UpdateIncomingWebhookStatus(ctx, db.UpdateIncomingWebhookStatusParams{
-					Status:       "failed",
-					ErrorMessage: pgtype.Text{String: processingErr.Error(), Valid: true},
-					ID:           w.ID,
-				})
-			} else {
-				api.Db.Queries.UpdateIncomingWebhookStatus(ctx, db.UpdateIncomingWebhookStatusParams{
-					Status: "success",
-					ID:     w.ID,
-				})
+			if len(webhook) == 0 {
+				break
 			}
+			var wg sync.WaitGroup
+			sem := make(chan struct{}, 10)
+			for _, w := range webhook {
+				wg.Add(1)
+				sem <- struct{}{}
+				go func(w db.IncomingWebhook) {
+					defer wg.Done()
+					defer func() { <-sem }()
+
+					var processingErr error
+
+					if w.EventType.String == "withdrawal.webhook" {
+						var webhookData internal.WebhookBody
+						if err := json.Unmarshal(w.Payload, &webhookData); err != nil {
+							processingErr = fmt.Errorf("decoding withdrawal webhook: %w", err)
+						} else {
+							processingErr = services.HandleWebhookLogic(ctx, webhookData, w, api.Db, api.Redis)
+						}
+					} else if w.EventType.String == "deposit.transfer" {
+						_, processingErr = services.DepositLogic(ctx, w.Payload, api.Db, api.Redis)
+					} else {
+						processingErr = fmt.Errorf("unknown event type: %s", w.EventType.String)
+					}
+
+					// Handle status updates & exponential-backoff retries
+					if processingErr != nil {
+						log.Printf("Worker failed to process webhook %s (retry_count=%d): %v", w.ID, w.RetryCount, processingErr)
+						_, updateErr := api.Db.Queries.MarkIncomingWebhookFailed(ctx, db.MarkIncomingWebhookFailedParams{
+							ErrorMessage: pgtype.Text{String: processingErr.Error(), Valid: true},
+							ID:           w.ID,
+						})
+						if updateErr != nil {
+							log.Printf("CRITICAL: webhook %s failed with %v, AND failed to schedule retry: %v", w.ID, processingErr, updateErr)
+						}
+					} else {
+						_, err := api.Db.Queries.UpdateIncomingWebhookStatus(ctx, db.UpdateIncomingWebhookStatusParams{
+							Status: "success",
+							ID:     w.ID,
+						})
+						if err != nil {
+							log.Printf("CRITICAL: processed webhook %s but failed to mark success: %v", w.ID, err)
+							var data struct {
+								Amount        string `json:"amount"`
+								Currency_code string `json:"currency_code"`
+								Metadata      struct {
+									Description       string `json:"description"`
+									Provider          string `json:"provider"`
+									CustomerID        string `json:"customer_id"`
+									ClientReference   string `json:"client_reference"`
+									ExternalReference string `json:"external_reference"`
+								} `json:"data"`
+							}
+							if err := json.Unmarshal(w.Payload, &data); err != nil {
+								log.Printf("failed to unmarshal payload: %v", err)
+							}
+							_, err := api.Db.Queries.AddReconciliationItem(ctx, db.AddReconciliationItemParams{
+								ReconciliationBatchID: w.ID,
+								ExternalReference:     w.ExternalEventID,
+								CurrencyCode:          data.Currency_code,
+								Amount: func() pgtype.Numeric {
+									amount, err := internal.StringToNumeric(data.Amount)
+									if err != nil {
+										log.Printf("invalid amount %q: %v", data.Amount, err)
+										return pgtype.Numeric{Valid: false}
+									}
+									return amount
+								}(),
+								Metadata: func() []byte {
+									b, err := json.Marshal(data.Metadata)
+									if err != nil {
+										log.Printf("failed to marshal metadata: %v", err)
+										return nil
+									}
+									return b
+								}(),
+							})
+							if err != nil {
+								log.Printf("CRITICAL: FAILED TO ADD TO RECONCILIATION: %v %v", w.ID, err)
+							}
+						}
+					}
+				}(w)
+			}
+			wg.Wait()
 		}
 	}
 }
 
 func OutboxEventProcessor(ctx context.Context, OutboxWorkSignal chan struct{}, api *routes.ApiConfig) {
 	for range OutboxWorkSignal {
-		events, err := api.Db.Queries.ListPendingOutboxEvents(ctx, 100)
-		if err != nil || len(events) == 0 {
-			continue
-		}
-		for _, e := range events {
-			outbox.OutboxEventKafka(ctx, e, api)
+		for {
+			events, err := api.Db.Queries.ListPendingOutboxEvents(ctx, 100)
+			if err != nil {
+				log.Printf("DB ERROR %v", err)
+				time.Sleep(time.Second)
+				break
+			}
+			if len(events) == 0 {
+				break
+			}
+			var wg sync.WaitGroup
+			sem := make(chan struct{}, 10)
+			for _, e := range events {
+				wg.Add(1)
+				sem <- struct{}{}
+				go func(e db.OutboxEvent) {
+					defer wg.Done()
+					defer func() { <-sem }()
+					if err := outbox.OutboxEventKafka(ctx, e, api); err != nil {
+						log.Printf("Outbox event %s failed (retry scheduled): %v", e.ID, err)
+					}
+				}(e)
+			}
+			wg.Wait()
 		}
 	}
 }
@@ -191,6 +314,8 @@ func Listener(ctx context.Context, WorkSignal chan struct{}, OutboxWorkSignal ch
 			default:
 			}
 		}
-		fmt.Printf("Notification payload recived: %s\n", notification.Payload)
+		if os.Getenv("LOG_LEVEL") == "debug" {
+			fmt.Printf("Notification payload recived: %s\n", notification.Payload)
+		}
 	}
 }

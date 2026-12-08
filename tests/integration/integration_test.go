@@ -49,7 +49,11 @@ func setup(t *testing.T) {
 	}
 
 	testDb = database.NewDb(connPool)
-	testRedis = redis.NewClient(&redis.Options{Addr: "redis:6379"})
+	redisAddr := os.Getenv("TEST_REDIS_ADDR")
+	if redisAddr == "" {
+		redisAddr = "localhost:6379"
+	}
+	testRedis = redis.NewClient(&redis.Options{Addr: redisAddr})
 
 	// Test Redis connection
 	_, err = testRedis.Ping(ctx).Result()

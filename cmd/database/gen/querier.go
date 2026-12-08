@@ -76,6 +76,7 @@ type Querier interface {
 	ListPendingOutboxEvents(ctx context.Context, limit int32) ([]OutboxEvent, error)
 	ListReconciliationItemsForBatch(ctx context.Context, reconciliationBatchID pgtype.UUID) ([]ReconciliationItem, error)
 	ListTransferRequestsByCustomer(ctx context.Context, arg ListTransferRequestsByCustomerParams) ([]TransferRequest, error)
+	MarkIncomingWebhookFailed(ctx context.Context, arg MarkIncomingWebhookFailedParams) (IncomingWebhook, error)
 	MarkJournalTransactionPosted(ctx context.Context, id pgtype.UUID) (JournalTransaction, error)
 	MarkOutboxEventDeadLetter(ctx context.Context, id pgtype.UUID) (OutboxEvent, error)
 	MarkOutboxEventFailed(ctx context.Context, arg MarkOutboxEventFailedParams) (OutboxEvent, error)
@@ -83,6 +84,7 @@ type Querier interface {
 	MarkReconciliationItemMatched(ctx context.Context, arg MarkReconciliationItemMatchedParams) (ReconciliationItem, error)
 	RebuildBalanceProjection(ctx context.Context, arg RebuildBalanceProjectionParams) error
 	ReleaseHold(ctx context.Context, arg ReleaseHoldParams) (FundsHold, error)
+	ResetStuckIncomingWebhooks(ctx context.Context) error
 	ResetStuckOutboxEvent(ctx context.Context) error
 	UpdateAccountStatus(ctx context.Context, arg UpdateAccountStatusParams) (Account, error)
 	UpdateCustomerStatus(ctx context.Context, arg UpdateCustomerStatusParams) (Customer, error)

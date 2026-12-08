@@ -6,6 +6,7 @@ import (
 	"log"
 	"net/http"
 	"os"
+	"strconv"
 	"time"
 
 	"github.com/OMODON-ETEMI/distributed-payments-engine/cmd/database"
@@ -32,7 +33,8 @@ import (
 // @query.collection.format multi
 
 func main() {
-	godotenv.Load("../.env")
+	_ = godotenv.Load(".env")
+	_ = godotenv.Load("../.env")
 
 	portString := os.Getenv("PORT")
 	if portString == "" {
@@ -48,13 +50,38 @@ func main() {
 		kafkaGroupID = "payment-engine-workers"
 	}
 
-	dbUrl := os.Getenv("e2e_TEST_DB_URL")
+	dbUrl := os.Getenv("DB_URL")
+	if dbUrl == "" {
+		dbUrl = os.Getenv("e2e_TEST_DB_URL")
+	}
+	if dbUrl == "" {
+		dbUser := os.Getenv("DB_USER")
+		dbPass := os.Getenv("DB_PASSWORD")
+		dbHost := os.Getenv("DB_HOST")
+		dbPort := os.Getenv("DB_PORT")
+		dbName := os.Getenv("DB_NAME")
+		if dbUser != "" && dbHost != "" && dbPort != "" && dbName != "" {
+			dbUrl = fmt.Sprintf("postgres://%s:%s@%s:%s/%s?sslmode=disable", dbUser, dbPass, dbHost, dbPort, dbName)
+		}
+	}
 	if dbUrl == "" {
 		log.Fatal("DB_URL is not found in the enviroment")
 	}
 
 	ctx := context.Background()
-	connPool, err := pgxpool.New(ctx, dbUrl)
+	poolCfg, err := pgxpool.ParseConfig(dbUrl)
+	if err != nil {
+		log.Fatal("Unable to parse database URL:", err)
+	}
+	poolSize := int32(50)
+	if poolEnv := os.Getenv("DB_CONNECTION_POOL_SIZE"); poolEnv != "" {
+		if parsed, convErr := strconv.Atoi(poolEnv); convErr == nil && parsed > 0 {
+			poolSize = int32(parsed)
+		}
+	}
+	poolCfg.MaxConns = poolSize
+
+	connPool, err := pgxpool.NewWithConfig(ctx, poolCfg)
 	if err != nil {
 		log.Fatal("Unable to connect to database:", err)
 	}
@@ -86,9 +113,16 @@ func main() {
 	}
 	defer adminClient.Close()
 
+	topicPartitions := 6
+	if partEnv := os.Getenv("KAFKA_TOPIC_PARTITIONS"); partEnv != "" {
+		if parsed, convErr := strconv.Atoi(partEnv); convErr == nil && parsed > 0 {
+			topicPartitions = parsed
+		}
+	}
+
 	topics := []kafka.TopicSpecification{
-		{Topic: "withdrawal.webhook", NumPartitions: 3, ReplicationFactor: 1},
-		{Topic: "deposite.transfer", NumPartitions: 3, ReplicationFactor: 1},
+		{Topic: "withdrawal.webhook", NumPartitions: topicPartitions, ReplicationFactor: 1},
+		{Topic: "deposit.transfer", NumPartitions: topicPartitions, ReplicationFactor: 1},
 	}
 
 	_, err = adminClient.CreateTopics(ctx, topics)
@@ -99,7 +133,13 @@ func main() {
 	redisClient := routes.NewRedis()
 
 	// Configure and create the MockProvider
-	mockProvider := routes.NewMockProvider("paystack", 0.0) // 20% failure rate for testing
+	failureRate := 0.0
+	if rateEnv := os.Getenv("MOCK_PROVIDER_FAILURE_RATE"); rateEnv != "" {
+		if parsed, convErr := strconv.ParseFloat(rateEnv, 64); convErr == nil && parsed >= 0 && parsed <= 1 {
+			failureRate = parsed
+		}
+	}
+	mockProvider := routes.NewMockProvider("paystack", failureRate)
 
 	// Configure the Circuit Breaker for the MockProvider
 	breakerConfig := internal.BreakerConfig{

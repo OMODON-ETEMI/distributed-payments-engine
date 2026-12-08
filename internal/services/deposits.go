@@ -256,7 +256,7 @@ func DepositLogic(ctx context.Context, payload []byte, d *database.Db, rdb *redi
 		if err != nil {
 			return fmt.Errorf("failed to create outbox event: %w", err)
 		}
-		if err := internal.SaveIdem(ctx, d.Queries, rdb, params.CustomerID, params.IdempotencyKeyID, idempkey.ID, payloadBytes, 201); err != nil {
+		if err := internal.SaveIdem(ctx, q, rdb, params.CustomerID, params.IdempotencyKeyID, idempkey.ID, payloadBytes, 201); err != nil {
 			return fmt.Errorf("error saving idempotency key: %v", err)
 		}
 		return nil

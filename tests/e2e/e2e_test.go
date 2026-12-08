@@ -29,11 +29,14 @@ func init() {
 func setupE2E(t *testing.T) {
 	// Verify server is running by making a simple health check request
 	client := &http.Client{Timeout: 5 * time.Second}
-	resp, err := client.Get(baseURL + "/v1/err")
+	resp, err := client.Get(baseURL + "/v1/healthz")
 	if err != nil {
 		t.Skipf("Server not running at %s: %v", baseURL, err)
 	}
 	resp.Body.Close()
+	if resp.StatusCode != 200 {
+		t.Skipf("Server health check returned %d at %s", resp.StatusCode, baseURL)
+	}
 
 	t.Logf("✓ Server running at %s", baseURL)
 }

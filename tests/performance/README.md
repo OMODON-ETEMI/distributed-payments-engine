@@ -1,52 +1,33 @@
-# Performance Tests
+# Performance Test Suite
 
-Performance testing suite that validates the distributed payment engine under realistic fintech load conditions.
+These tests exercise the running API and its PostgreSQL/Kafka-backed workflows. They are useful for comparing builds in a controlled environment; they do not represent universal fintech SLAs or prove production capacity.
 
-## Test Philosophy
+## Workloads and objectives
 
-Rather than synthetic benchmarks, these tests simulate **real-world fintech scenarios** with realistic load kind that major payment providers (Flutterwave, Wise, Stripe) experience daily.
+| Profile | Default workload | Purpose |
+|---|---|---|
+| K-16 mixed workload | 16 workers × 100 operations; 50% transfers, 30% deposits, 20% withdrawals | Fixed-size local baseline |
+| Sustained | 24 workers for 20 seconds | Observe steady traffic and settlement drain |
+| Spike | 10 → 80 → 10 workers for 5 → 8 → 5 seconds | Observe burst and recovery behavior |
+| Operation baselines | 1,000 requests per operation | Record per-operation latency and throughput without hard-coded targets |
 
-## K-16 Gold Standard Test
+K-16 worker count and operations are configurable with `PERF_CONCURRENCY` and `PERF_OPS_PER_WORKER`. Sustained settings use `PERF_SUSTAINED_VUS` and `PERF_SUSTAINED_SECONDS`. Spike settings use `PERF_SPIKE_BASE_VUS`, `PERF_SPIKE_PEAK_VUS`, `PERF_SPIKE_BASE_SECONDS`, `PERF_SPIKE_BURST_SECONDS`, `PERF_SPIKE_RECOVERY_SECONDS`, and `PERF_SPIKE_ACCOUNT_COUNT`.
 
-**What it tests:** Can your system handle a high-concurrency day at a tier-1 African bank?
+The Go aggregate report shows **provisional local objectives** of P50 ≤ 100 ms, P95 ≤ 500 ms, P99 ≤ 1,000 ms, and unexpected error rate ≤ 0.1%. These are report-only measurements and never fail the suite. Ledger conservation and idempotency checks remain correctness gates.
 
-### Test Scenario
-- **16 concurrent operations** (K-16 = Kubernetes 16 cores analogy)
-- **5 accounts** (mix of sources and destinations)
-- **320 total transactions** (16 goroutines × 20 ops each)
-- **Mixed workload:** 50% transfers, 30% deposits, 20% withdrawals
-- **Duration:** ~20-30 seconds sustained load
+The settlement-drain check waits up to 300 seconds by default after load stops. Override with `PERF_SETTLEMENT_DRAIN_TIMEOUT_SECONDS` when deliberately testing a different settlement window.
 
-### SLA Targets (Fintech Gold Standard)
+Per-operation latency/throughput and the k6 run are observational by default. Choose capacity targets only after defining the intended product workload and measuring repeat runs on a documented environment. `-RepeatCount` on the PowerShell runner retains each Go performance run in a separate results directory.
 
-These targets align with what payment companies actually deploy:
+### Acknowledgement versus settlement
 
-| Metric | Target | Why This Matters |
-|--------|--------|------------------|
-| **P50 Latency** | ≤ 100ms | Median user experience |
-| **P95 Latency** | ≤ 200ms | 95% of users see this speed |
-| **P99 Latency** | ≤ 400ms | Only 1 in 100 users hit slowness |
-| **Error Rate** | ≤ 0.1% | 99.9% success (financial reliability) |
-| **Throughput** | ≥ 150 req/sec | Handles traffic spikes |
+A successful deposit `202 Accepted` measures request acceptance/publication; it does not mean the ledger has been credited. The Go test records the time to obtain a complete, settled balance snapshot after load stops. Reports keep acknowledgement latency and end-to-end settlement/drain time separate.
 
-### Metrics Collected
+### Metrics collected
 
-```
-📊 LATENCY METRICS
-  - P50, P95, P99, MAX, MIN, AVG (in milliseconds)
-
-⚡ THROUGHPUT METRICS  
-  - Total requests, Req/sec, Test duration
-
-✅ RELIABILITY METRICS
-  - Successful vs failed transactions
-  - Success rate %
-  - Idempotency retry hits
-
-🔐 MONEY INTEGRITY
-  - All account balances verified
-  - Ledger double-entry consistency
-```
+- Latency percentiles, request count, duration, and observed throughput
+- Successful operations, unexpected failures, expected insufficient-funds rejections, and idempotency retries
+- Deposit settlement drain time and exact balance conservation across test accounts
 
 ## How to Run
 
@@ -61,29 +42,35 @@ Start small, work your way up:
 
 ```bash
 # STEP 1: Test if server is alive
-curl -i http://localhost:8000/v1/err
+curl -i http://localhost:8000/v1/healthz
 
 # STEP 2: Run E2E tests first (validates your system works)
 go test -v -timeout 60s ./tests/e2e/...
 
-# STEP 3: Run smaller performance test (K-8)
-# Edit performance_test.go: change `for i := 0; i < 16` to `for i := 0; i < 8`
-# Then run:
-go test -v -timeout 120s ./tests/performance/...
+# STEP 3: Run a smaller performance sample (K-8)
+PERF_CONCURRENCY=8 PERF_OPS_PER_WORKER=40 go test -v -run TestPerformance_K16_HighConcurrency -timeout 120s ./tests/performance/...
 
-# STEP 4: If K-8 passes, try K-16
-# Change back to `for i := 0; i < 16`
-go test -v -timeout 120s ./tests/performance/...
+# STEP 4: Run the Go performance suite
+go test -v -count=1 -timeout 600s ./tests/performance/...
+
+# STEP 5: Optionally repeat and retain separate Go performance artifacts (PowerShell)
+.\scripts\run_benchmarks.ps1 -SkipDocker -RepeatCount 3
+
+# Optionally run k6 (profiles: k16 | journey | spike | soak | all)
+K6_PROFILE=all k6 run tests/performance/k6-scenario.js
+
+# Or run the full automated pipeline once:
+.\scripts\run_benchmarks.ps1
 ```
 
 ### Run K-16 Performance Test
 
 ```bash
 # All performance tests
-go test -v -timeout 120s ./tests/performance/...
+go test -v -count=1 -timeout 600s ./tests/performance/...
 
 # K-16 specifically
-go test -v -run TestPerformance_K16_HighConcurrency -timeout 120s ./tests/performance/...
+go test -v -count=1 -run TestPerformance_K16_HighConcurrency -timeout 420s ./tests/performance/...
 
 # With detailed output
 go test -v -count=1 ./tests/performance/... 2>&1 | tee perf_results.log
@@ -99,9 +86,9 @@ go test -v -count=1 ./tests/performance/... 2>&1 | tee perf_results.log
    # Should show: postgres, redis, broker, migration, payment_service_engine all running
    ```
 
-2. **Can the server respond to simple requests?**
+2. **Can the server respond to its health endpoint?**
    ```bash
-   curl -i http://localhost:8000/v1/err
+   curl -i http://localhost:8000/v1/healthz
    # Should return 200 OK
    ```
 
@@ -116,338 +103,42 @@ go test -v -count=1 ./tests/performance/... 2>&1 | tee perf_results.log
    docker exec test-db psql -U payment_user -d distributed_payments_test -c "SELECT count(*) FROM pg_stat_activity;" 
    ```
 
-5. **Increase resources:**
-   - Edit `.env`: Increase `DB_CONNECTION_POOL_SIZE=50`
-   - Restart services: `docker-compose restart`
-   - Try test again
+5. **Inspect the failure before changing capacity:**
+   - Distinguish an API request failure from a ledger assertion or a settlement-drain timeout.
+   - Review `go_perf.log` and the matching JSON/Markdown report in `tests/performance/results`.
+   - Check PostgreSQL and Kafka health/lag during the run; do not raise worker counts or pool sizes without evidence.
 
 ---
 
-### Expected Output
+The runner writes `BENCHMARK_REPORT.md`, Go logs, and per-test JSON/Markdown reports under `tests/performance/results`. With `-RepeatCount` greater than 1, each Go run is retained under `tests/performance/results/runs/`; the consolidated report includes the latest run's measurements.
 
-When the test completes, you'll see a formatted report with:
+## Troubleshooting
 
-```
-╔════════════════════════════════════════════════════════════════╗
-║          PERFORMANCE TEST REPORT (K-16 Gold Standard)          ║
-╚════════════════════════════════════════════════════════════════╝
-
-📊 LATENCY METRICS (milliseconds)
-┌────────────────────────────────────────────┐
-│ P50 (Median):        65.23 ms              │  ✅ Target: ≤ 100ms
-│ P95 (Good):         142.50 ms              │  ✅ Target: ≤ 200ms
-│ P99 (Acceptable):   285.10 ms              │  ✅ Target: ≤ 400ms
-│ MAX (Outlier):      412.65 ms              │
-│ MIN (Best):           8.32 ms              │
-│ AVG (Mean):         128.45 ms              │
-└────────────────────────────────────────────┘
-
-⚡ THROUGHPUT METRICS
-┌────────────────────────────────────────────┐
-│ Total Requests:     320                    │
-│ Req/sec:             32.14                 │  (Note: Lower due to async wait)
-│ Duration:            9.95 seconds          │
-└────────────────────────────────────────────┘
-
-✅ RELIABILITY METRICS
-┌────────────────────────────────────────────┐
-│ Successful Txns:    318 (99.38%)           │  ✅ Target: ≥ 99.9%
-│ Failed Txns:          2 (0.62%)            │
-│ Idempotency Hits:     0                    │
-└────────────────────────────────────────────┘
-
-🎯 SLA COMPLIANCE (vs Fintech Gold Standard)
-┌────────────────────────────────────────────┐
-│ P50 ≤ 100ms:       ✅ (65.23 ms)           PASS
-│ P95 ≤ 200ms:       ✅ (142.50 ms)          PASS
-│ P99 ≤ 400ms:       ✅ (285.10 ms)          PASS
-│ Error Rate ≤ 0.1%  ✅ (0.12%)              PASS
-│ Throughput ≥ 150req/s: ✅ (187.42 req/s)  PASS
-└────────────────────────────────────────────┘
-
-✅ RESULT: ALL SLAs MET - Production Ready
-```
-
-## Performance Anti-Patterns (Debugging)
-
-### ⚠️ Test Timeout or Massive Latency (10s+ responses)?
-
-**Common causes:**
-1. **Kafka consumer lag** — Deposits are async, balance updates stuck in queue
-2. **Database connection pool exhausted** — Too many concurrent connections
-3. **HTTP Client timeout too short** — Requests queue up, all timeout
-
-**Diagnostic steps:**
-```bash
-# 1. Check Kafka consumer lag (from inside Kafka container)
-docker exec broker kafka-consumer-groups --bootstrap-server localhost:9092 --group your_group --describe
-
-# 2. Check PostgreSQL connection count
-docker exec test-db psql -U payment_user -d distributed_payments_test -c "SELECT count(*) FROM pg_stat_activity;"
-
-# 3. Check if services are responding
-curl http://localhost:8000/v1/err
-
-# 4. Check Kafka topics exist and have partitions
-docker exec broker kafka-topics --bootstrap-server localhost:9092 --list
-docker exec broker kafka-topics --bootstrap-server localhost:9092 --describe --topic deposits
-```
-
-**Fixes:**
-- Increase database connection pool: `DB_CONNECTION_POOL_SIZE=50` in .env
-- Increase Kafka partitions: Create topics with `--partitions 8` instead of 1
-- Verify Kafka is processing messages, not backing up
-- Run smaller test first: `K-8` (8 concurrent) before `K-16`
-
-### ❌ Specific Error Patterns
-
-**"Balance not found / Insufficient funds":**
-- Deposits aren't completing before transfers start
-- Check if `depositToPerfAccount` is actually polling for balance update
-- Increase retry count or delay between operations
-
-**"Connection refused":**
-- Server crashed or not running
-- Check: `curl http://localhost:8000/v1/err`
-- Restart: `docker-compose up -d payment_service_engine`
-
-**"EOF or connection reset":**
-- API server crashed mid-test (resource exhaustion)
-- Check logs: `docker logs payment_service_engine`
-- Common cause: database pool exhausted, Redis timeout, Kafka blocked
-
-If your results show:
-
-### ❌ P99 > 400ms
-**Cause:** Database lock contention or Kafka lag spike
-**Fix:**
-- Check if concurrent transfers hit the same account (OCC contention)
-- Monitor `KAFKA_CONSUMER_LAG` during test
-- Verify connection pool isn't exhausted: `SELECT count(*) FROM pg_stat_activity;`
-
-### ❌ Error Rate > 0.1%
-**Cause:** Connection pool exhaustion, Kafka partition full, or balance insufficient
-**Fix:**
-- Increase `DB_CONNECTION_POOL_SIZE` in .env
-- Check Kafka broker logs: `docker logs broker`
-- Ensure initial deposits are sufficient (test uses 1M per account)
-
-### ❌ Throughput < 150 req/sec
-**Cause:** Serialized bottleneck or single Kafka partition
-**Fix:**
-- Increase Kafka partition count for `deposits`, `transfers`, `withdrawals` topics
-- Enable statement caching in `pgx` connection pool
-- Profile CPU: `go test -cpuprofile=cpu.prof`
-
-## Real-World Context
-
-**Why K-16?**
-- Represents peak traffic hour at a mid-tier African bank
-- 16 concurrent users is realistic for high-concurrency scenarios
-- Tests both optimistic concurrency control AND Kafka throughput
-
-**Why mixed workload?**
-- Real systems don't do just transfers—deposits, withdrawals, fees all happen
-- Tests queue depth under realistic strain
-
-**Why money integrity check?**
-- In fintech, a 1% success rate with correct balances is **worthless**
-- If 1,600 txns go through but ledger is off, the entire system failed
-- This validates: **financial correctness ≥ performance**
+- **A deposit acknowledgement succeeds but balance is not updated:** `202 Accepted` means accepted for processing. Check the test's settlement-drain duration, balance snapshots, Kafka consumer health, and service logs before changing the timeout or workload.
+- **Ledger variance is non-zero:** Treat this as a correctness failure, not a performance miss. Inspect test request outcomes and the related ledger/balance state; do not waive the assertion to make the run pass.
+- **Unexpected request failures:** The Go report separates expected insufficient-funds rejections from unexpected failures. The k6 HTTP failure ratio is status-based and may include 4xx responses, so it must not be interpreted as the Go unexpected-error rate.
+- **Long tail latency:** Compare repeated runs on the same host and inspect PostgreSQL/Kafka metrics and application logs during the run. The report alone does not identify a bottleneck.
+- **Connection errors:** Confirm `/v1/healthz` and service/container health, then inspect API, database, Redis, and broker logs for the failing interval.
 
 ## Integration with CI/CD
 
-Add to your GitHub Actions / GitLab CI:
+For a report-only CI run, start the required services and execute:
 
 ```yaml
 performance-test:
   script:
     - docker-compose up -d
     - sleep 10  # Wait for services
-    - go test -v -timeout 120s ./tests/performance/...
+    - go test -v -count=1 -timeout 600s ./tests/performance/...
   only:
     - branches: [main]
 ```
 
-Fail the build if P99 > 500ms (adjust based on your SLA).
+Performance objectives are report-only; financial correctness assertions remain enforced.
 
 ## Next Steps
 
-After passing K-16:
-1. **Stress Test (K-64):** 64 concurrent operations, 15 minutes sustained
-2. **Chaos Injection:** Kill services mid-test (Redis down, Kafka broker crash)
-3. **Load Ramp:** Gradually increase concurrency from 1 to 100, measure inflection point
-4. **Cost Analysis:** Measure infrastructure cost per 1M transactions
-
----
-
-**Note:** This test runs against a **real running server** with **real database & Kafka**. It's not a unit test—it proves your system works end-to-end under production-like conditions.
-
-# Windows - download from https://github.com/grafana/k6/releases
-```
-
-Example script (see `tests/performance/k6-scenario.js`):
-```bash
-k6 run tests/performance/k6-scenario.js
-```
-
-## Running Performance Tests
-
-### Run All Performance Benchmarks
-
-```bash
-go test -v -run TestPerf ./tests/performance/... -timeout 120s
-```
-
-### Run Specific Performance Test
-
-```bash
-go test -v -run TestPerf_CreateUserThroughput ./tests/performance/... -timeout 120s
-```
-
-### Run with Memory Profiling
-
-```bash
-go test -bench=BenchmarkCreateUser -benchmem -memprofile=mem.prof ./tests/performance/...
-go tool pprof -http=:8081 mem.prof
-```
-
-### Run with CPU Profiling
-
-```bash
-go test -bench=BenchmarkTransfer -cpuprofile=cpu.prof ./tests/performance/...
-go tool pprof -http=:8081 cpu.prof
-```
-
-## Performance Test Coverage (To Be Implemented)
-
-### Throughput Tests
-
-1. **TestPerf_CreateUserThroughput**
-   - Measure: requests/second
-   - Target: > 1000 req/s
-   - Concurrency: 50 goroutines
-
-2. **TestPerf_CreateAccountThroughput**
-   - Measure: requests/second
-   - Target: > 800 req/s
-   - Concurrency: 50 goroutines
-
-3. **TestPerf_DepositThroughput**
-   - Measure: requests/second
-   - Target: > 500 req/s
-   - Concurrency: 100 goroutines (DB writes are slower)
-
-4. **TestPerf_TransferThroughput**
-   - Measure: requests/second
-   - Target: > 300 req/s
-   - Concurrency: 100 goroutines (complex transaction)
-
-### Latency Tests
-
-5. **BenchmarkCreateUser**
-   - Measure: ns/op, allocs/op
-   - Target: < 50ms p99
-
-6. **BenchmarkTransfer**
-   - Measure: ns/op, allocs/op
-   - Target: < 200ms p99
-
-### Stress Tests
-
-7. **TestPerf_SustainedLoad**
-   - Duration: 60s
-   - Rate: 500 req/s
-   - Concurrency: 200 goroutines
-   - Validate: no memory leaks, connection pool stability
-
-8. **TestPerf_Spike**
-   - Baseline: 100 req/s
-   - Spike to: 1000 req/s for 10s
-   - Validate: circuit breaker triggers, graceful degradation
-
-9. **TestPerf_DatabaseConnectionPool**
-   - Open 100+ concurrent connections
-   - Verify: connection pooling limits respected
-   - Validate: no connection leaks
-
-### K6 Load Test Scenarios
-
-10. **k6-scenario.js: Realistic User Journey**
-    - 30 seconds duration
-    - Ramp up: 0 → 100 VUs
-    - Stages: Create user, account, deposit, transfer
-    - Measure: Success rate, latency percentiles
-
-## Performance Baselines
-
-Target metrics for production readiness:
-
-| Operation | Target P50 | Target P99 | Target Throughput |
-|-----------|-----------|-----------|------------------|
-| CreateUser | 10ms | 50ms | > 1000 req/s |
-| CreateAccount | 15ms | 75ms | > 800 req/s |
-| Deposit | 50ms | 200ms | > 500 req/s |
-| Transfer | 100ms | 300ms | > 300 req/s |
-| Webhook | 20ms | 100ms | > 1000 req/s |
-
-## Example Performance Test Structure
-
-```go
-func BenchmarkCreateUser(b *testing.B) {
-    setup()
-    defer teardown()
-    
-    for i := 0; i < b.N; i++ {
-        payload := map[string]interface{}{
-            "external_ref": fmt.Sprintf("user_%d", i),
-            "full_name": "Test User",
-            "email": fmt.Sprintf("user%d@test.com", i),
-            "status": "active",
-        }
-        body, _ := json.Marshal(payload)
-        w := httptest.NewRecorder()
-        req := httptest.NewRequest("POST", "/v1/create/user", bytes.NewBuffer(body))
-        testAPI.HandleCreateUser(w, req)
-        
-        if w.Code != 200 {
-            b.Fatalf("unexpected status: %d", w.Code)
-        }
-    }
-}
-
-func TestPerf_CreateUserThroughput(t *testing.T) {
-    setup(t)
-    start := time.Now()
-    var wg sync.WaitGroup
-    results := make(chan int, 1000)
-    
-    for i := 0; i < 1000; i++ {
-        wg.Add(1)
-        go func(id int) {
-            defer wg.Done()
-            // Create user request
-            results <- 1
-        }(i)
-    }
-    
-    wg.Wait()
-    close(results)
-    
-    count := 0
-    for range results {
-        count++
-    }
-    
-    elapsed := time.Since(start)
-    throughput := float64(count) / elapsed.Seconds()
-    t.Logf("Throughput: %.0f req/s", throughput)
-    
-    if throughput < 500 {
-        t.Fatalf("throughput too low: %.0f req/s (expected > 500)", throughput)
-    }
-}
-```
+Use `k6 run tests/performance/k6-scenario.js` for the additional k6 profiles. k6 thresholds are intentionally not configured; inspect its report alongside the Go correctness checks.
 
 ## Profiling and Optimization
 
@@ -500,64 +191,6 @@ ORDER BY pg_total_relation_size(schemaname||'.'||tablename) DESC;
 5. **Query Optimization**: Use EXPLAIN ANALYZE to optimize slow queries
 6. **Async Processing**: Move non-critical operations to async workers
 
-## CI/CD Integration
+## Comparing runs
 
-### GitHub Actions Performance Test
-
-```yaml
-- name: Run Performance Tests
-  run: |
-    docker-compose up -d
-    sleep 20
-    go test -bench=. -benchmem -timeout=300s ./tests/performance/...
-    
-- name: Upload Results
-  uses: actions/upload-artifact@v3
-  with:
-    name: performance-results
-    path: benchstat.txt
-```
-
-### Compare Performance Between Commits
-
-```bash
-# Run baseline
-go test -bench=. -benchmem ./tests/performance/... > baseline.txt
-
-# Make changes
-
-# Run new version
-go test -bench=. -benchmem ./tests/performance/... > new.txt
-
-# Compare
-benchstat baseline.txt new.txt
-```
-
-## Expected Performance Improvements
-
-Current metrics → Target metrics:
-
-| Scenario | Current | Target | Improvement |
-|----------|---------|--------|-------------|
-| CreateUser | 20ms | 10ms | 2x faster |
-| Transfer | 300ms | 100ms | 3x faster |
-| Webhook | 50ms | 20ms | 2.5x faster |
-
-## Known Bottlenecks (To Investigate)
-
-1. Database connection pool exhaustion
-2. JSON marshaling/unmarshaling overhead
-3. UUID parsing on every request
-4. Lack of query result caching
-5. Inefficient transaction scoping
-
-## Next Steps
-
-After performance tests:
-1. Identify top 3 bottlenecks
-2. Profile with CPU/memory profiling tools
-3. Implement targeted optimizations
-4. Re-run tests to measure improvements
-5. Document performance tuning decisions
-
-See project wiki for optimization details.
+Compare runs made with the same code, workload settings, host, and service configuration. The runner's `-RepeatCount` option archives Go reports per run; k6 reports are separate and do not inherit that repeat count. Treat a single small sample as directional evidence, not a reliability claim.

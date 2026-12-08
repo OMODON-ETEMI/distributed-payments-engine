@@ -37,8 +37,8 @@ func (api *ApiConfig) HandleWithdraw(w http.ResponseWriter, r *http.Request) {
 		internal.RespondWithError(w, 400, fmt.Sprintf("Error parsing Json: %v", err))
 		return
 	}
-	if params.IdempotencyKeyID == "" || params.CustomerID == "" || params.DestinationAccountID == "" || params.CurrencyCode == "" || params.Sourcesystem == "" || params.Amount == "" || params.FeeAmount == "" || params.ClientReference == "" || params.ExternalReference == "" {
-		internal.RespondWithError(w, 400, "missing required fields: idempotency_key_id, customer_id, destination_account_id, currency_code, source_system, amount, fee_amount, client_reference, external_reference")
+	if params.IdempotencyKeyID == "" || params.CustomerID == "" || params.SourceAccountID == "" || params.DestinationAccountID == "" || params.CurrencyCode == "" || params.Sourcesystem == "" || params.Amount == "" || params.FeeAmount == "" || params.ClientReference == "" || params.ExternalReference == "" {
+		internal.RespondWithError(w, 400, "missing required fields: idempotency_key_id, customer_id, source_account_id, destination_account_id, currency_code, source_system, amount, fee_amount, client_reference, external_reference")
 		return
 	}
 
