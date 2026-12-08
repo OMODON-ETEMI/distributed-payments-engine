@@ -1,5 +1,7 @@
 # Spike-10-80-10
 
+> Historical artifact: provenance is incomplete. Commit SHA, exact runner command, host/container resources, and Docker limits were not captured.
+
 - **Timestamp**: 2026-12-08T12:20:57Z
 - **Target**: http://localhost:8000
 - **Concurrency**: 80

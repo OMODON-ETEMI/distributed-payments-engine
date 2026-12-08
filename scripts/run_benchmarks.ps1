@@ -107,14 +107,61 @@ $ReportPath = Join-Path $ResultsDir "BENCHMARK_REPORT.md"
 $Timestamp = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
 $CpuName = (Get-CimInstance Win32_Processor | Select-Object -First 1 -ExpandProperty Name)
 $RamGB = [math]::Round((Get-CimInstance Win32_ComputerSystem).TotalPhysicalMemory / 1GB, 1)
+$CommitSha = (git rev-parse HEAD).Trim()
+$ExactGoCommand = "go test -v -count=1 -timeout 600s ./tests/performance/... "
+$PerfEnvironment = @(
+    "PERF_CONCURRENCY=$((if ($env:PERF_CONCURRENCY) { $env:PERF_CONCURRENCY } else { '16' }))"
+    "PERF_OPS_PER_WORKER=$((if ($env:PERF_OPS_PER_WORKER) { $env:PERF_OPS_PER_WORKER } else { '100' }))"
+    "PERF_SUSTAINED_VUS=$((if ($env:PERF_SUSTAINED_VUS) { $env:PERF_SUSTAINED_VUS } else { '24' }))"
+    "PERF_SUSTAINED_SECONDS=$((if ($env:PERF_SUSTAINED_SECONDS) { $env:PERF_SUSTAINED_SECONDS } else { '20' }))"
+    "PERF_SPIKE_BASE_VUS=$((if ($env:PERF_SPIKE_BASE_VUS) { $env:PERF_SPIKE_BASE_VUS } else { '10' }))"
+    "PERF_SPIKE_PEAK_VUS=$((if ($env:PERF_SPIKE_PEAK_VUS) { $env:PERF_SPIKE_PEAK_VUS } else { '80' }))"
+    "PERF_SPIKE_BASE_SECONDS=$((if ($env:PERF_SPIKE_BASE_SECONDS) { $env:PERF_SPIKE_BASE_SECONDS } else { '5' }))"
+    "PERF_SPIKE_BURST_SECONDS=$((if ($env:PERF_SPIKE_BURST_SECONDS) { $env:PERF_SPIKE_BURST_SECONDS } else { '8' }))"
+    "PERF_SPIKE_RECOVERY_SECONDS=$((if ($env:PERF_SPIKE_RECOVERY_SECONDS) { $env:PERF_SPIKE_RECOVERY_SECONDS } else { '5' }))"
+    "PERF_SPIKE_ACCOUNT_COUNT=$((if ($env:PERF_SPIKE_ACCOUNT_COUNT) { $env:PERF_SPIKE_ACCOUNT_COUNT } else { '16' }))"
+    "PERF_SETTLEMENT_DRAIN_TIMEOUT_SECONDS=$((if ($env:PERF_SETTLEMENT_DRAIN_TIMEOUT_SECONDS) { $env:PERF_SETTLEMENT_DRAIN_TIMEOUT_SECONDS } else { '300' }))"
+    "DB_CONNECTION_POOL_SIZE=$((if ($env:DB_CONNECTION_POOL_SIZE) { $env:DB_CONNECTION_POOL_SIZE } else { '50' }))"
+) -join "`n"
+
+$DockerInspect = docker inspect postgres redis broker payment_service_engine 2>$null |
+    ConvertFrom-Json |
+    ForEach-Object {
+        "- **Container** ``$($_.Name.TrimStart('/'))``: NanoCPUs=$($_.HostConfig.NanoCpus); Memory=$($_.HostConfig.Memory) bytes"
+    }
+$DockerStats = docker stats --no-stream --format "{{.Name}},CPU={{.CPUPerc}},Mem={{.MemUsage}},Limit={{.MemPerc}}" 2>$null
+
+$ManifestPath = Join-Path $ResultsDir "benchmark_provenance.txt"
+@"
+Generated (UTC): $Timestamp
+Git commit SHA: $CommitSha
+Go: $(go version)
+Host: $CpuName, ${RamGB} GB RAM
+Exact Go performance command: $ExactGoCommand
+Load environment:
+$PerfEnvironment
+Target API: $env:API_BASE_URL
+Docker Compose resource limits:
+$($DockerInspect -join "`n")
+Docker stats snapshot:
+$($DockerStats -join "`n")
+"@ | Set-Content -Path $ManifestPath
 
 $Header = @"
 # Distributed Payments Engine — Published Benchmark Results
 
 - **Generated (UTC)**: $Timestamp
+- **Git commit SHA**: ``$CommitSha``
+- **Go performance command**: ``$ExactGoCommand``
+- **Go performance environment**:
+$($PerfEnvironment.Split("`n") | ForEach-Object { "`n  - ``$_``" })
 - **Go performance-suite runs**: $RepeatCount (individual artifacts retained under ``tests/performance/results/runs`` when repeated)
 - **Environment**: Windows ($CpuName, ${RamGB} GB RAM), Go $(go version), Docker Compose (PostgreSQL 16, Redis 7, Kafka KRaft 7.9.0)
 - **Target API**: ``$env:API_BASE_URL``
+- **Docker container limits**:
+$($DockerInspect | ForEach-Object { "`n  $_" })
+- **Docker stats snapshot**:
+$($DockerStats | ForEach-Object { "`n  - ``$_``" })
 
 ---
 

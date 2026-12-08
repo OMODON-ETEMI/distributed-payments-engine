@@ -122,6 +122,8 @@ The runner writes `BENCHMARK_REPORT.md`, Go logs, and per-test JSON/Markdown rep
 
 ## Integration with CI/CD
 
+There is currently no checked-in CI workflow. Before publishing a report in CI, add a pinned runner environment and capture the commit SHA, exact command and load variables, host CPU/RAM, Docker CPU/memory limits, and container versions.
+
 For a report-only CI run, start the required services and execute:
 
 ```yaml
@@ -194,3 +196,36 @@ ORDER BY pg_total_relation_size(schemaname||'.'||tablename) DESC;
 ## Comparing runs
 
 Compare runs made with the same code, workload settings, host, and service configuration. The runner's `-RepeatCount` option archives Go reports per run; k6 reports are separate and do not inherit that repeat count. Treat a single small sample as directional evidence, not a reliability claim.
+
+## Reproducible benchmark template
+
+Use the runner for a provenance-bearing run:
+
+```powershell
+git rev-parse HEAD
+$env:PERF_CONCURRENCY="16"; $env:PERF_OPS_PER_WORKER="100"
+$env:PERF_SUSTAINED_VUS="24"; $env:PERF_SUSTAINED_SECONDS="20"
+$env:PERF_SPIKE_BASE_VUS="10"; $env:PERF_SPIKE_PEAK_VUS="80"
+$env:PERF_SPIKE_BASE_SECONDS="5"; $env:PERF_SPIKE_BURST_SECONDS="8"; $env:PERF_SPIKE_RECOVERY_SECONDS="5"
+$env:PERF_SPIKE_ACCOUNT_COUNT="16"
+$env:PERF_SETTLEMENT_DRAIN_TIMEOUT_SECONDS="300"
+$env:DB_CONNECTION_POOL_SIZE="50"
+.\scripts\run_benchmarks.ps1 -SkipDocker -RepeatCount 3 -K6Profile all
+```
+
+Record the generated `benchmark_provenance.txt` alongside the reports. A publishable run must include:
+
+- Git commit SHA and `git status --short` (the worktree must be clean)
+- Exact environment-variable values and exact Go/k6 commands
+- K-16 mixed, sustained, spike, and operation payload counts
+- Host CPU model, logical/physical cores, RAM, and power plan
+- Docker CPU/memory limits and a `docker stats --no-stream` snapshot
+- PostgreSQL lock waits/pool saturation and Kafka consumer lag for the run
+
+Before interpreting transfer tail latency or settlement drain, capture these measurements:
+
+- `pg_stat_activity` rows waiting on account or balance-projection locks
+- `pgxpool` acquire wait time and pool exhausted events
+- Kafka broker lag and consumer group lag
+- P2P account distribution and whether several workers target the same account
+- Outbox `processing`, `failed`, and `pending` counts during load and recovery

@@ -1,5 +1,7 @@
 # Operation Baseline Benchmark Results
 
+> Historical artifact: provenance is incomplete. Commit SHA, exact runner command, host/container resources, and Docker limits were not captured; values below are not publishable benchmark baselines.
+
 Per-operation latency, throughput, and error rates are observations only; no product capacity targets are configured.
 
 | Operation | Concurrency | Reqs | Throughput | P50 | P95 | P99 | Unexpected Error Rate |

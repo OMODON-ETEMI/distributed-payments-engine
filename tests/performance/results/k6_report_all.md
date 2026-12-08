@@ -1,5 +1,7 @@
 # Distributed Payments Engine — k6 Benchmark Report (ALL)
 
+> Historical artifact: provenance is incomplete. Commit SHA, exact k6 command and load parameters, host/container resources, and Docker limits were not captured; values below are not publishable benchmark baselines.
+
 - **Target URL**: `http://localhost:8000`
 - **Profile**: `all`
 - **Duration**: 95.69 s

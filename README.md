@@ -1,13 +1,14 @@
 # Distributed Payments Engine
 
-> A Go payment-ledger project focused on transaction integrity, idempotent APIs, asynchronous settlement, and measurable performance under load.
+> A non-production-certified Go payments and ledger engine for exploring double-entry accounting, idempotent APIs, asynchronous settlement, and local load behavior.
 >
-> **Scope:** This is an engineering portfolio and local-development project. It is not an audited or production-certified payment processor; external-provider behavior is simulated.
+> **Scope:** This repository implements a local development and engineering-portfolio system. PostgreSQL holds the ledger, Redis supports idempotency coordination, Kafka is used for asynchronous workflows, and external providers are simulated. It is not audited, deployed as a live processor, or production-certified.
 
 [![Go Version](https://img.shields.io/badge/Go-1.25+-00ADD8?style=for-the-badge&logo=go&logoColor=white)](https://go.dev/)
 [![PostgreSQL](https://img.shields.io/badge/PostgreSQL-16+-316192?style=for-the-badge&logo=postgresql&logoColor=white)](https://www.postgresql.org/)
 [![Redis](https://img.shields.io/badge/Redis-7+-DC382D?style=for-the-badge&logo=redis&logoColor=white)](https://redis.io/)
 [![Kafka](https://img.shields.io/badge/Kafka-Streaming-231F20?style=for-the-badge&logo=apachekafka&logoColor=white)](https://kafka.apache.org/)
+[![CI](https://github.com/OMODON-ETEMI/distributed-payments-engine/actions/workflows/ci.yml/badge.svg)](https://github.com/OMODON-ETEMI/distributed-payments-engine/actions/workflows/ci.yml)
 
 ---
 
@@ -26,6 +27,16 @@ This project demonstrates:
 ---
 
 ## Architecture and Trade-offs
+
+```mermaid
+flowchart LR
+    Client[Client] --> API[Go API / Chi]
+    API --> PostgreSQL[(PostgreSQL)]
+    PostgreSQL --> Outbox[Transactional outbox]
+    Outbox -->|NOTIFY| Kafka[Kafka]
+    Kafka --> Worker[Settlement worker]
+    Worker --> PostgreSQL
+```
 
 ### 1. **Double-Entry Accounting (Not Just "Create Transfer")**
 
@@ -114,14 +125,15 @@ Transfer writes run in a database transaction and acquire account and balance-pr
 
 | Component | Choice | Why |
 |-----------|--------|-----|
-| **Language** | Go (Golang) | Fast compile, simple syntax, goroutines make concurrency easy |
-| **Router** | Chi | Lightweight, fast, minimal overhead |
-| **Database** | PostgreSQL 16+ | Transactions, constraints, `LISTEN/NOTIFY`, and JSON support |
-| **Query Generation** | sqlc | Generates typed Go methods from SQL queries |
-| **Cache** | Redis 7+ | Idempotency coordination and cached responses |
-| **Messaging** | Apache Kafka | Asynchronous event processing |
-| **API Docs** | Swagger/OpenAPI | Self-documenting, interactive testing |
-| **External Providers** | Paystack (mock) | Real payment gateway patterns |
+| **Language** | Go | Chosen over Node or Python for explicit dependency handling, typed concurrent workers, and predictable single-binary deployment in this ledger service |
+| **Router** | Chi | Chosen over Gin and `net/http` because middleware is composable and the API stays close to the standard library without coupling handlers to a framework |
+| **Database** | PostgreSQL 16+ | Chosen over a document store or SQLite for ACID transactions, row locks, constraints, and `LISTEN/NOTIFY` required by the ledger and outbox |
+| **Query Generation** | sqlc | Chosen over GORM or reflection-based mapping for compile-time typed SQL and direct control of locking and transaction statements |
+| **Cache** | Redis 7+ | Chosen over an application-only cache for fast idempotency coordination; PostgreSQL remains the durable source of truth |
+| **Messaging** | Apache Kafka | Chosen over a database-only queue when demonstrating replayable, consumer-group-based asynchronous settlement; the local broker is single-node and non-production |
+| **API Docs** | Swagger/OpenAPI | Chosen over ad hoc README-only endpoints so the running API exposes an interactive contract and generated route documentation |
+| **External Providers** | Paystack-style mock | Chosen over a live gateway for deterministic local tests; the implementation is not an integration or certification of Paystack |
+| **Local Operations** | Docker Compose | Chosen over separate manual installation scripts to give the API, PostgreSQL, Redis, Kafka, and migrations one reproducible local lifecycle; it is not a production deployment topology |
 
 ---
 
@@ -208,6 +220,22 @@ go test -count=1 -timeout 600s ./tests/performance/...
 
 See [`tests/performance/README.md`](tests/performance/README.md) for workload profiles, tuning variables, and repeatable run instructions.
 
+## 60-Second Demo
+
+From a clean checkout with Docker running:
+
+```bash
+docker compose up -d --build
+curl -i http://localhost:8000/v1/healthz
+go test -count=1 -timeout 120s ./tests/e2e/...
+go test -count=1 -timeout 600s ./tests/performance/...
+docker compose ps
+```
+
+- **Transfer:** The end-to-end suite creates accounts and posts a P2P transfer through the HTTP API, then verifies journal and balance state.
+- **Duplicate idempotency retry:** Repeating the same idempotency key must not post the transfer again. A concurrent retry receives `429`; a completed retry returns the cached response instead of creating another journal effect.
+- **Zero ledger variance:** The performance suite reconciles account balances and expected journal totals and fails if variance is non-zero.
+
 ---
 
 ## Design Decisions and Operational Boundaries
@@ -252,33 +280,19 @@ These are **project-local comparison objectives**, not universal SLAs or product
 
 ### Recorded workload results
 
-Snapshot generated 2026-12-08 on one local run. `ABOVE` means the measured value exceeded the local comparison objective; it does not mean the payment functionality assertion failed. The exact source revision and runner command were not captured; Docker CPU and memory limits were also not recorded. See the report for the provenance limitations.
+The prior snapshot is not published as a reproducible benchmark because its commit SHA, exact runner command, and Docker CPU/memory limits were not captured. These values are retained only as unverified historical artifacts. Do not use them for capacity, trend, or PR-comparison decisions.
 
-| Profile | Load | Throughput | P50 | P95 | P99 | Correctness / notes |
-|---|---|---:|---:|---:|---:|---|
-| Go K-16 mixed | 16 workers, 1,645 requests | 120.72 req/s | 114.54 ms (above) | 316.67 ms | 421.98 ms | 0 unexpected errors; 0 ledger variance; 2.25 s settlement drain |
-| Sustained | 24 workers, 20.25 s | 136.77 req/s | 37.97 ms | 575.06 ms (above) | 813.37 ms | 0 unexpected errors; 0 ledger variance; 0.32 s drain |
-| Spike | 10 → 80 → 10 workers, 19.78 s | 685.81 req/s | 35.81 ms | 168.64 ms | 607.62 ms | 0 unexpected errors; 0 ledger variance; 128.87 s settlement drain |
-| k6 mixed workload | 23,282 total requests | 243.31 req/s | 196.20 ms (above) | 608.41 ms (above) | Not reported | 0% HTTP failure ratio; all operation checks passed |
+The benchmark runner now captures a commit SHA, exact Go command, load environment, host CPU/RAM, Docker container limits, and `docker stats` in `benchmark_provenance.txt`. See [the reproducible benchmark template](tests/performance/README.md#reproducible-benchmark-template).
+
+The P2P hot path holds source, destination, and fee-revenue account rows plus balance-projection rows in one PostgreSQL transaction. Shared accounts serialize through ordered `FOR UPDATE` locks. The API also defaults to 50 pgx connections, while the spike profile can run 80 workers, so pool acquisition and lock wait become the likely first load-pressure mechanisms to measure. The outbox publisher processes batches of 100 with 10 goroutines, so Kafka backlog and delivery health can also extend drain time. These are hypotheses, not a confirmed diagnosis: capture lock waits, pool saturation, consumer lag, and Docker utilization before attributing latency.
 
 The k6 HTTP failure ratio is status-based; it is not the same metric as the Go report's unexpected error rate.
 
 ### Per-operation baseline
 
-The operation baseline used 1,000 requests per operation. These are observations, not acceptance thresholds.
+Per-operation latency and throughput numbers are withheld from the README as unverified historical artifacts. They lack the commit SHA, exact runner command, and Docker resource limits required for comparative publication.
 
-| Operation | Concurrency | Throughput | P50 | P95 | P99 |
-|---|---:|---:|---:|---:|---:|
-| Create user | 50 | 3,816 req/s | 7.65 ms | 35.22 ms | 142.70 ms |
-| Create account | 50 | 2,624 req/s | 17.99 ms | 23.11 ms | 29.93 ms |
-| Deposit acknowledgement | 64 | 2,794 req/s | 1.52 ms | 48.93 ms | 256.69 ms |
-| P2P transfer | 32 | 56.66 req/s | 504.57 ms | 1,084.10 ms | 1,563.99 ms |
-| Balance query | 50 | 10,695 req/s | 3.90 ms | 9.10 ms | 11.77 ms |
-| Webhook ingest | 50 | 17,730 req/s | 2.31 ms | 4.85 ms | 6.43 ms |
-
-The separate sequential Go transfer microbenchmark measured **14.81 ms/op** (96 iterations, 8,184 B/op, 102 allocs/op). It sends one request at a time and is not directly comparable to the concurrent latency percentiles above.
-
-Transfers are the clear performance outlier in this snapshot. At 32 workers, transfer P50 was 504.57 ms and P95 was 1,084.10 ms, while balance and webhook requests remained much faster. That is a performance investigation signal, not evidence that the transfer flow is functionally incorrect.
+No transfer or settlement latency value is currently a publishable baseline until the provenance and resource diagnostics above are captured.
 
 ### Correctness evidence is separate
 
@@ -294,43 +308,12 @@ See the [full benchmark report](tests/performance/results/BENCHMARK_REPORT.md) a
 
 ---
 
-## 🎓 What I Learned Building This
+## Production Trade-offs
 
-**Go:**
-- Goroutines for concurrent processing
-- Context for graceful shutdown
-- Error handling patterns
-
-**Distributed Systems:**
-- Transactional Outbox Pattern
-- Event sourcing principles
-- Circuit breaker pattern
-- Idempotency strategies
-
-**PostgreSQL:**
-- Transaction boundaries and row-level locking
-- LISTEN/NOTIFY as a worker wake-up mechanism
-- SQLC-generated typed query methods
-
-**Kafka:**
-- Topic initialization and consumer group management
-- At-least-once delivery semantics
-- Partition leadership and rebalancing
-
-**Fintech:**
-- Why double-entry ledgers are non-negotiable
-- How real payment systems are built
-- Risk mitigation strategies
-
-**Docker:**
-- Multi-container networking (this was surprisingly hard)
-- Image optimization (multi-stage builds)
-- Service-to-service communication
-
-**Testing:**
-- E2E test patterns for async systems
-- Using `assertBalance()` to wait for async consumers
-- Idempotency verification in tests
+- **Ledger consistency:** Double-entry writes and ordered row locks protect invariants, while shared account rows serialize some concurrent transfers. Higher throughput requires partitioning or workload isolation with an explicit correctness proof.
+- **Multi-broker Kafka durability:** The local Compose topology has one broker and replication factor 1. Production would use multiple brokers, replicated topics, min-in-sync-replicas and acknowledgement policies matched to the replay and delivery requirements, consumer lag monitoring, and a documented dead-letter and replay procedure.
+- **Separate balance reads from ledger writes:** PostgreSQL balance projections serve account reads while journal and projection updates remain in the same ledger transaction. A production read/write separation or cache/projection strategy must define replication lag, invalidation, reconciliation, and stale-read behavior rather than bypassing ledger truth.
+- **External-provider resilience:** Live provider calls would require connection and response timeouts, bounded retries with jitter and backoff, provider idempotency keys, circuit-breaker state, reconciliation, and dead-letter handling. The mock provider in this repository proves local behavior only and does not demonstrate a live gateway integration.
 
 ---
 
@@ -349,8 +332,6 @@ I'm a **Backend Engineer** focused on reliable Go services, transaction integrit
 
 <div align="center">
 
-**"Code is cheap, but financial integrity is priceless."**
-
-Built with ❤️ and a lot of Go.
+**Code is cheap, but financial integrity is priceless.**
 
 </div>

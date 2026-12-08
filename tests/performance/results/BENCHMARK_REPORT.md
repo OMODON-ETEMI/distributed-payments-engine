@@ -1,5 +1,7 @@
 # Distributed Payments Engine — Published Benchmark Results
 
+> **Provenance warning:** This snapshot is retained as a historical artifact, not a publishable or reproducible benchmark. The source revision, exact runner command, and Docker CPU/memory allocation were not captured. Its latency, throughput, and drain figures must not be used for capacity claims or PR comparisons.
+
 - **Generated (UTC)**: 2026-12-08T12:25:55Z
 - **Go performance-suite runs**: 1 (individual artifacts retained under `tests/performance/results/runs` when repeated)
 - **Environment**: Windows (11th Gen Intel(R) Core(TM) i7-11800H @ 2.30GHz, 15.7 GB RAM), Go 1.26.2 (windows/amd64), Docker Compose (PostgreSQL 16, Redis 7, Kafka KRaft 7.9.0)

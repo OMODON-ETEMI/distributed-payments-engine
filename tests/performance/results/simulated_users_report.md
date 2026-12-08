@@ -1,5 +1,7 @@
 # Simulated User Journeys Report
 
+> Historical artifact: provenance is incomplete. Commit SHA, exact runner command, host/container resources, and Docker limits were not captured.
+
 - **Simulated Concurrent Users**: 20
 - **Users Completed Cleanly**: 20 / 20
 - **Total Duration**: 0.96s
