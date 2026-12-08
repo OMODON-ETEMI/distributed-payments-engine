@@ -46,7 +46,7 @@ func (api *ApiConfig) HandleGetBalancesForAccount(w http.ResponseWriter, r *http
 
 	balances, err := services.GetBalance(r.Context(), *Acct, api.Db.Queries)
 	if err != nil {
-		internal.RespondWithError(w, 500, fmt.Sprintf("Error looking up balance for Account ID:%w %v", Acct.ID, err))
+		internal.RespondWithError(w, 500, fmt.Sprintf("Error looking up balance for Account ID:%s %v", Acct.ID, err))
 		return
 	}
 
